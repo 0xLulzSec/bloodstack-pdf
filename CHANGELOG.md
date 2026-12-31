@@ -5,6 +5,8 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-31
+
 - Audit fix: UTF-16BE metadata surrogate pairs decode to astral
   characters (lone surrogates become U+FFFD) instead of erasing
   the whole value; WinAnsi encoding/decoding covers the full
@@ -23,8 +25,6 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
   moved the example program to the `examples/` workspace member, and pinned
   the toolchain in `workspace.blood`.
 
-## [0.1.0] - 2026-12-31
-
 ### Added
 
 - PDF 1.4 writer: multi-page documents (A4, Letter, A5, Legal, custom
@@ -40,5 +40,14 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
   metadata from literal or hex strings, including UTF-16BE values.
 - Structural validator for header, EOF marker, `startxref`, and xref
   offsets.
+
+### Known limitations
+
+- The parser is basic by design: header version, page count,
+  document-info metadata, and structural validation — not a full
+  content-stream interpreter or editor.
+- Text uses the 14 core fonts with WinAnsi encoding (no embedded-font
+  subsetting), images embed as JPEG `DCTDecode` only, and output is
+  PDF 1.4 with a classic cross-reference table.
 
 Tested with Blood toolchain 0.0.28.
