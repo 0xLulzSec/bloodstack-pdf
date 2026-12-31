@@ -1,0 +1,983 @@
+namespace bloodstack_pdf
+
+// bloodstack-pdf: PDF writer and basic parser in pure Blood.
+//
+// Writer: multi-page documents, the 14 core fonts, text, lines,
+// rectangles, circles, and JPEG images embedded as DCTDecode XObjects.
+// Output is a PDF 1.4 file with a classic cross-reference table whose
+// byte offsets are computed from the assembled bytes.
+//
+// Parser: header version, page count, and document-info metadata
+// (title, author, subject, keywords, creator, producer), plus a
+// structural validator that checks the header, EOF marker, startxref
+// pointer, and every xref offset against its object header.
+//
+// Coordinates are PDF points (1/72 inch) with the origin at the
+// bottom-left of the page, y growing upward, as in the PDF spec.
+
+// ---------- color ----------
+
+pub struct Color {
+    r: f64 = 0.0,
+    g: f64 = 0.0,
+    b: f64 = 0.0,
+}
+
+pub fn rgb(r: f64, g: f64, b: f64) -> Color {
+    Color { r: clamp01(r), g: clamp01(g), b: clamp01(b) }
+}
+
+pub fn gray(v: f64) -> Color { rgb(v, v, v) }
+pub fn black() -> Color { rgb(0.0, 0.0, 0.0) }
+pub fn white() -> Color { rgb(1.0, 1.0, 1.0) }
+pub fn red() -> Color { rgb(0.85, 0.15, 0.15) }
+pub fn green() -> Color { rgb(0.15, 0.6, 0.25) }
+pub fn blue() -> Color { rgb(0.15, 0.3, 0.85) }
+pub fn orange() -> Color { rgb(0.95, 0.5, 0.1) }
+
+fn clamp01(v: f64) -> f64 {
+    if v < 0.0 { 0.0 } else if v > 1.0 { 1.0 } else { v }
+}
+
+// ---------- core fonts ----------
+
+pub enum Font {
+    Helvetica
+    HelveticaBold
+    HelveticaOblique
+    HelveticaBoldOblique
+    TimesRoman
+    TimesBold
+    TimesItalic
+    TimesBoldItalic
+    Courier
+    CourierBold
+    CourierOblique
+    CourierBoldOblique
+    Symbol
+    ZapfDingbats
+}
+
+pub fn font_name(f: Font) -> str {
+    match f {
+        .Helvetica => "Helvetica",
+        .HelveticaBold => "Helvetica-Bold",
+        .HelveticaOblique => "Helvetica-Oblique",
+        .HelveticaBoldOblique => "Helvetica-BoldOblique",
+        .TimesRoman => "Times-Roman",
+        .TimesBold => "Times-Bold",
+        .TimesItalic => "Times-Italic",
+        .TimesBoldItalic => "Times-BoldItalic",
+        .Courier => "Courier",
+        .CourierBold => "Courier-Bold",
+        .CourierOblique => "Courier-Oblique",
+        .CourierBoldOblique => "Courier-BoldOblique",
+        .Symbol => "Symbol",
+        .ZapfDingbats => "ZapfDingbats",
+    }
+}
+
+fn font_index(f: Font) -> u64 {
+    match f {
+        .Helvetica => 0,
+        .HelveticaBold => 1,
+        .HelveticaOblique => 2,
+        .HelveticaBoldOblique => 3,
+        .TimesRoman => 4,
+        .TimesBold => 5,
+        .TimesItalic => 6,
+        .TimesBoldItalic => 7,
+        .Courier => 8,
+        .CourierBold => 9,
+        .CourierOblique => 10,
+        .CourierBoldOblique => 11,
+        .Symbol => 12,
+        .ZapfDingbats => 13,
+    }
+}
+
+fn font_at(index: u64) -> Font {
+    if index == 1 { .HelveticaBold }
+    else if index == 2 { .HelveticaOblique }
+    else if index == 3 { .HelveticaBoldOblique }
+    else if index == 4 { .TimesRoman }
+    else if index == 5 { .TimesBold }
+    else if index == 6 { .TimesItalic }
+    else if index == 7 { .TimesBoldItalic }
+    else if index == 8 { .Courier }
+    else if index == 9 { .CourierBold }
+    else if index == 10 { .CourierOblique }
+    else if index == 11 { .CourierBoldOblique }
+    else if index == 12 { .Symbol }
+    else if index == 13 { .ZapfDingbats }
+    else { .Helvetica }
+}
+
+// Approximate rendered width in points. Courier is exact (600 units
+// per glyph); the proportional families use a per-character average,
+// good enough for centering and rough layout.
+pub fn text_width(f: Font, size: f64, s: str) -> f64 {
+    let idx = font_index(f)
+    let factor = if idx >= 8 && idx <= 11 { 0.6 }
+        else if idx >= 4 && idx <= 7 { 0.48 }
+        else { 0.52 }
+    let chars: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        if (s.byte(i) & 192) != 128 { chars = chars + 1 }
+        i = i + 1
+    }
+    chars.to_f64() * size * factor
+}
+
+// ---------- page sizes (points) ----------
+
+pub fn a4_width() -> f64 { 595.28 }
+pub fn a4_height() -> f64 { 841.89 }
+pub fn letter_width() -> f64 { 612.0 }
+pub fn letter_height() -> f64 { 792.0 }
+
+// ---------- images ----------
+
+pub struct Image {
+    data: Vec<u8> = [],
+    width_px: u64 = 0,
+    height_px: u64 = 0,
+    components: u64 = 3,
+}
+
+// Read pixel dimensions and component count from a JPEG start-of-frame
+// segment (SOF0/SOF1/SOF2). Returns (width, height, components).
+pub fn jpeg_info(data: Vec<u8>) -> Result<(u64, u64, u64), str> {
+    if data.len() < 4 || data[0] != 255 || data[1] != 216 {
+        return .Err("not a JPEG: bad start-of-image marker")
+    }
+    let i: u64 = 2
+    loop {
+        if i + 4 > data.len() { return .Err("truncated JPEG") }
+        if data[i] != 255 { return .Err("corrupt JPEG segment") }
+        let marker = data[i + 1]
+        if marker == 216 || marker == 1 || (marker >= 208 && marker <= 215) {
+            i = i + 2
+            continue
+        }
+        if marker == 217 { return .Err("JPEG has no frame segment") }
+        let seg_len = data[i + 2].to_u64() * 256 + data[i + 3].to_u64()
+        if seg_len < 2 || i + 2 + seg_len > data.len() {
+            return .Err("truncated JPEG segment")
+        }
+        if marker == 192 || marker == 193 || marker == 194 {
+            if seg_len < 8 { return .Err("short JPEG frame segment") }
+            let h = data[i + 5].to_u64() * 256 + data[i + 6].to_u64()
+            let w = data[i + 7].to_u64() * 256 + data[i + 8].to_u64()
+            let comp = data[i + 9].to_u64()
+            if w == 0 || h == 0 { return .Err("JPEG frame has zero size") }
+            if comp != 1 && comp != 3 && comp != 4 {
+                return .Err("unsupported JPEG component count")
+            }
+            return .Ok((w, h, comp))
+        }
+        i = i + 2 + seg_len
+    }
+}
+
+// ---------- page ----------
+
+pub struct Page {
+    width: f64 = 595.28,
+    height: f64 = 841.89,
+    content: str = "",
+    fonts_used: Vec<u64> = [],
+    images: Vec<Image> = [],
+}
+
+pub fn Page.new(width: f64, height: f64) -> Page {
+    Page { width: width, height: height }
+}
+
+pub fn Page.a4() -> Page { Page.new(a4_width(), a4_height()) }
+pub fn Page.letter() -> Page { Page.new(letter_width(), letter_height()) }
+pub fn Page.a5() -> Page { Page.new(419.53, 595.28) }
+pub fn Page.legal() -> Page { Page.new(612.0, 1008.0) }
+
+fn Page.op(mut p: Page, s: str) {
+    p.content = "${p.content}${s}\n"
+}
+
+fn Page.use_font(mut p: Page, f: Font) {
+    let idx = font_index(f)
+    let seen = false
+    for u in p.fonts_used { if u == idx { seen = true } }
+    if !seen { p.fonts_used.push(idx) }
+}
+
+// Draw one line of text with its baseline at (x, y).
+pub fn Page.text(mut p: Page, x: f64, y: f64, f: Font, size: f64, c: Color, s: str) {
+    p.use_font(f)
+    let fi = font_index(f) + 1
+    p.op("BT /F${fi} ${fmt(size)} Tf ${fmt(c.r)} ${fmt(c.g)} ${fmt(c.b)} rg ${fmt(x)} ${fmt(y)} Td (${escape_text(s)}) Tj ET")
+}
+
+// Draw text centered horizontally on cx, baseline at y.
+pub fn Page.text_centered(mut p: Page, cx: f64, y: f64, f: Font, size: f64, c: Color, s: str) {
+    let w = text_width(f, size, s)
+    p.text(cx - w / 2.0, y, f, size, c, s)
+}
+
+// Draw newline-separated lines downward from (x, y), stepping by
+// `leading` points per line. Returns the y below the last line.
+pub fn Page.text_block(mut p: Page, x: f64, y: f64, f: Font, size: f64, leading: f64, c: Color, s: str) -> f64 {
+    let cy = y
+    for line in s.split("\n") {
+        p.text(x, cy, f, size, c, line)
+        cy = cy - leading
+    }
+    cy
+}
+
+pub fn Page.line(mut p: Page, x1: f64, y1: f64, x2: f64, y2: f64, width: f64, c: Color) {
+    p.op("${fmt(c.r)} ${fmt(c.g)} ${fmt(c.b)} RG ${fmt(width)} w ${fmt(x1)} ${fmt(y1)} m ${fmt(x2)} ${fmt(y2)} l S")
+}
+
+pub fn Page.rect_stroke(mut p: Page, x: f64, y: f64, w: f64, h: f64, width: f64, c: Color) {
+    p.op("${fmt(c.r)} ${fmt(c.g)} ${fmt(c.b)} RG ${fmt(width)} w ${fmt(x)} ${fmt(y)} ${fmt(w)} ${fmt(h)} re S")
+}
+
+pub fn Page.rect_fill(mut p: Page, x: f64, y: f64, w: f64, h: f64, c: Color) {
+    p.op("${fmt(c.r)} ${fmt(c.g)} ${fmt(c.b)} rg ${fmt(x)} ${fmt(y)} ${fmt(w)} ${fmt(h)} re f")
+}
+
+pub fn Page.rect_fill_stroke(mut p: Page, x: f64, y: f64, w: f64, h: f64, width: f64, fill: Color, stroke: Color) {
+    p.op("${fmt(fill.r)} ${fmt(fill.g)} ${fmt(fill.b)} rg ${fmt(stroke.r)} ${fmt(stroke.g)} ${fmt(stroke.b)} RG ${fmt(width)} w ${fmt(x)} ${fmt(y)} ${fmt(w)} ${fmt(h)} re B")
+}
+
+fn circle_path(cx: f64, cy: f64, r: f64) -> str {
+    let k = r * 0.5522847498
+    "${fmt(cx + r)} ${fmt(cy)} m ${fmt(cx + r)} ${fmt(cy + k)} ${fmt(cx + k)} ${fmt(cy + r)} ${fmt(cx)} ${fmt(cy + r)} c ${fmt(cx - k)} ${fmt(cy + r)} ${fmt(cx - r)} ${fmt(cy + k)} ${fmt(cx - r)} ${fmt(cy)} c ${fmt(cx - r)} ${fmt(cy - k)} ${fmt(cx - k)} ${fmt(cy - r)} ${fmt(cx)} ${fmt(cy - r)} c ${fmt(cx + k)} ${fmt(cy - r)} ${fmt(cx + r)} ${fmt(cy - k)} ${fmt(cx + r)} ${fmt(cy)} c"
+}
+
+pub fn Page.circle_stroke(mut p: Page, cx: f64, cy: f64, r: f64, width: f64, c: Color) {
+    p.op("${fmt(c.r)} ${fmt(c.g)} ${fmt(c.b)} RG ${fmt(width)} w ${circle_path(cx, cy, r)} S")
+}
+
+pub fn Page.circle_fill(mut p: Page, cx: f64, cy: f64, r: f64, c: Color) {
+    p.op("${fmt(c.r)} ${fmt(c.g)} ${fmt(c.b)} rg ${circle_path(cx, cy, r)} f")
+}
+
+// Embed a JPEG and draw it into the rectangle (x, y, w, h); the
+// image is scaled to fit that rectangle exactly.
+pub fn Page.image(mut p: Page, jpeg: Vec<u8>, x: f64, y: f64, w: f64, h: f64) -> Result<(), str> {
+    let info = jpeg_info(jpeg)
+    match info {
+        .Err(m) => .Err(m.clone()),
+        .Ok((pw, ph, comp)) => {
+            p.images.push(Image { data: jpeg.clone(), width_px: pw, height_px: ph, components: comp })
+            let n = p.images.len()
+            p.op("q ${fmt(w)} 0 0 ${fmt(h)} ${fmt(x)} ${fmt(y)} cm /Im${n} Do Q")
+            .Ok(())
+        },
+    }
+}
+
+// ---------- document ----------
+
+pub struct Document {
+    title: str = "",
+    author: str = "",
+    subject: str = "",
+    keywords: str = "",
+    creator: str = "bloodstack-pdf",
+    producer: str = "bloodstack-pdf",
+    pages: Vec<Page> = [],
+}
+
+pub fn Document.new() -> Document { Document {} }
+
+pub fn Document.set_title(mut d: Document, v: str) { d.title = v.clone() }
+pub fn Document.set_author(mut d: Document, v: str) { d.author = v.clone() }
+pub fn Document.set_subject(mut d: Document, v: str) { d.subject = v.clone() }
+pub fn Document.set_keywords(mut d: Document, v: str) { d.keywords = v.clone() }
+pub fn Document.set_creator(mut d: Document, v: str) { d.creator = v.clone() }
+
+pub fn Document.add_page(mut d: Document, p: Page) {
+    d.pages.push(p.clone())
+}
+
+pub fn Document.page_count(d: Document) -> u64 { d.pages.len() }
+
+fn bytes_of(s: str) -> Vec<u8> { std.bytes.of_str(s) }
+
+fn push_bytes(mut out: Vec<u8>, data: Vec<u8>) {
+    for b in data { out.push(b) }
+}
+
+fn push_str(mut out: Vec<u8>, s: str) {
+    push_bytes(mut out, bytes_of(s))
+}
+
+// Serialize to a complete PDF 1.4 file. A document with no pages
+// still yields a valid file with one blank A4 page.
+pub fn Document.to_bytes(d: Document) -> Vec<u8> {
+    let pages = d.pages.clone()
+    if pages.is_empty() { pages.push(Page.a4()) }
+
+    // Fonts actually used, in core-font order.
+    let used = Vec.new<u64>()
+    let fi: u64 = 0
+    loop {
+        if fi >= 14 { break }
+        let seen = false
+        for pg in pages {
+            for u in pg.fonts_used { if u == fi { seen = true } }
+        }
+        if seen { used.push(fi) }
+        fi = fi + 1
+    }
+
+    // Object layout: 1 catalog, 2 page tree, 3 info, then font
+    // objects, then per page: page, content, image objects.
+    let font_obj = Map.new<u64, u64>()
+    let next: u64 = 4
+    for u in used {
+        font_obj.insert(u, next)
+        next = next + 1
+    }
+    let page_obj = Vec.new<u64>()
+    let content_obj = Vec.new<u64>()
+    let image_obj = Vec.new<Vec<u64>>()
+    for pg in pages {
+        page_obj.push(next)
+        next = next + 1
+        content_obj.push(next)
+        next = next + 1
+        let imgs = Vec.new<u64>()
+        for _img in pg.images {
+            imgs.push(next)
+            next = next + 1
+        }
+        image_obj.push(imgs.clone())
+    }
+    let total = next - 1
+
+    let objects = Map.new<u64, Vec<u8>>()
+    objects.insert(1, bytes_of("<< /Type /Catalog /Pages 2 0 R >>"))
+
+    let kids = "".clone()
+    let pi: u64 = 0
+    loop {
+        if pi >= pages.len() { break }
+        kids = "${kids}${page_obj[pi]} 0 R "
+        pi = pi + 1
+    }
+    objects.insert(2, bytes_of("<< /Type /Pages /Kids [${kids}] /Count ${pages.len()} >>"))
+
+    let info = "<<".clone()
+    if !d.title.is_empty() { info = "${info} /Title (${escape_text(d.title)})" }
+    if !d.author.is_empty() { info = "${info} /Author (${escape_text(d.author)})" }
+    if !d.subject.is_empty() { info = "${info} /Subject (${escape_text(d.subject)})" }
+    if !d.keywords.is_empty() { info = "${info} /Keywords (${escape_text(d.keywords)})" }
+    if !d.creator.is_empty() { info = "${info} /Creator (${escape_text(d.creator)})" }
+    if !d.producer.is_empty() { info = "${info} /Producer (${escape_text(d.producer)})" }
+    info = "${info} >>"
+    objects.insert(3, bytes_of(info))
+
+    for u in used {
+        let obj = font_obj.get(u) ?? 0
+        let enc = if u >= 12 { "" } else { " /Encoding /WinAnsiEncoding" }
+        objects.insert(obj, bytes_of("<< /Type /Font /Subtype /Type1 /BaseFont /${font_name(font_at(u))}${enc} >>"))
+    }
+
+    let pi2: u64 = 0
+    loop {
+        if pi2 >= pages.len() { break }
+        let pg = pages[pi2].clone()
+        let res = "<< /Font <<".clone()
+        for u in pg.fonts_used {
+            let fo = font_obj.get(u) ?? 0
+            res = "${res} /F${u + 1} ${fo} 0 R"
+        }
+        res = "${res} >>"
+        if !pg.images.is_empty() {
+            res = "${res} /XObject <<"
+            let ii: u64 = 0
+            loop {
+                if ii >= pg.images.len() { break }
+                res = "${res} /Im${ii + 1} ${image_obj[pi2][ii]} 0 R"
+                ii = ii + 1
+            }
+            res = "${res} >>"
+        }
+        res = "${res} >>"
+        objects.insert(page_obj[pi2], bytes_of("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${fmt(pg.width)} ${fmt(pg.height)}] /Resources ${res} /Contents ${content_obj[pi2]} 0 R >>"))
+
+        let content = Vec.new<u8>()
+        push_str(mut content, "<< /Length ${pg.content.len()} >>\nstream\n")
+        push_str(mut content, pg.content)
+        push_str(mut content, "endstream")
+        objects.insert(content_obj[pi2], content.clone())
+
+        let ii2: u64 = 0
+        loop {
+            if ii2 >= pg.images.len() { break }
+            let img = pg.images[ii2].clone()
+            let cs = if img.components == 1 { "/DeviceGray" }
+                else if img.components == 4 { "/DeviceCMYK" }
+                else { "/DeviceRGB" }
+            let decode = if img.components == 4 { " /Decode [1 0 1 0 1 0 1 0]" } else { "" }
+            let body = Vec.new<u8>()
+            push_str(mut body, "<< /Type /XObject /Subtype /Image /Width ${img.width_px} /Height ${img.height_px} /ColorSpace ${cs} /BitsPerComponent 8 /Filter /DCTDecode${decode} /Length ${img.data.len()} >>\nstream\n")
+            push_bytes(mut body, img.data)
+            push_str(mut body, "\nendstream")
+            objects.insert(image_obj[pi2][ii2], body.clone())
+            ii2 = ii2 + 1
+        }
+        pi2 = pi2 + 1
+    }
+
+    // Assemble, recording the byte offset of every object.
+    let out = Vec.new<u8>()
+    push_str(mut out, "%PDF-1.4\n%")
+    out.push(226)
+    out.push(227)
+    out.push(207)
+    out.push(211)
+    push_str(mut out, "\n")
+    let offsets = Vec.new<u64>()
+    offsets.push(0)
+    let n: u64 = 1
+    loop {
+        if n > total { break }
+        offsets.push(out.len())
+        push_str(mut out, "${n} 0 obj\n")
+        let body = objects.get(n) ?? Vec.new<u8>()
+        push_bytes(mut out, body)
+        push_str(mut out, "\nendobj\n")
+        n = n + 1
+    }
+
+    let xref_at = out.len()
+    push_str(mut out, "xref\n0 ${total + 1}\n")
+    push_str(mut out, "0000000000 65535 f \n")
+    let n2: u64 = 1
+    loop {
+        if n2 > total { break }
+        push_str(mut out, "${pad10(offsets[n2])} 00000 n \n")
+        n2 = n2 + 1
+    }
+    push_str(mut out, "trailer\n<< /Size ${total + 1} /Root 1 0 R /Info 3 0 R >>\nstartxref\n${xref_at}\n%%EOF\n")
+    out
+}
+
+pub fn Document.save(d: Document, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, d.to_bytes())?
+}
+
+fn pad10(v: u64) -> str {
+    let s = "${v}"
+    loop {
+        if s.len() >= 10 { break }
+        s = "0${s}"
+    }
+    s
+}
+
+// ---------- number and text formatting ----------
+
+// PDF number: at most 3 decimals, no trailing zeros, no "-0".
+pub fn fmt(v: f64) -> str {
+    let scaled = (v * 1000.0 + if v >= 0.0 { 0.5 } else { -0.5 }).to_i64()
+    if scaled == 0 { return "0" }
+    let neg = scaled < 0
+    let a = if neg { 0 - scaled } else { scaled }
+    let whole = a / 1000
+    let frac = a % 1000
+    let sign = if neg { "-" } else { "" }
+    if frac == 0 { return "${sign}${whole}" }
+    let fs = "${frac}"
+    loop {
+        if fs.len() >= 3 { break }
+        fs = "0${fs}"
+    }
+    loop {
+        if !fs.ends_with("0") { break }
+        fs = fs[0..fs.len() - 1].clone()
+    }
+    "${sign}${whole}.${fs}"
+}
+
+// Escape a string for a PDF literal string in WinAnsi encoding.
+// Latin-1 code points map to their byte; common typographic
+// punctuation maps to its WinAnsi slot; anything else becomes "?".
+pub fn escape_text(s: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let b0 = s.byte(i).to_u64()
+        let cp: u64 = 0
+        let adv: u64 = 1
+        if b0 < 128 {
+            cp = b0
+        } else if b0 >= 240 && i + 3 < s.len() {
+            cp = ((b0 & 7) << 18) | ((s.byte(i + 1).to_u64() & 63) << 12)
+                | ((s.byte(i + 2).to_u64() & 63) << 6) | (s.byte(i + 3).to_u64() & 63)
+            adv = 4
+        } else if b0 >= 224 && i + 2 < s.len() {
+            cp = ((b0 & 15) << 12) | ((s.byte(i + 1).to_u64() & 63) << 6)
+                | (s.byte(i + 2).to_u64() & 63)
+            adv = 3
+        } else if b0 >= 192 && i + 1 < s.len() {
+            cp = ((b0 & 31) << 6) | (s.byte(i + 1).to_u64() & 63)
+            adv = 2
+        } else {
+            cp = 63
+        }
+        i = i + adv
+        let byte = winansi_byte(cp)
+        if byte == 40 || byte == 41 || byte == 92 {
+            out = "${out}\\"
+            out = "${out}${char_str(byte)}"
+        } else if byte == 10 {
+            out = "${out}\\n"
+        } else if byte == 13 {
+            out = "${out}\\r"
+        } else if byte < 32 || byte >= 127 {
+            out = "${out}\\${octal3(byte)}"
+        } else {
+            out = "${out}${char_str(byte)}"
+        }
+    }
+    out
+}
+
+fn winansi_byte(cp: u64) -> u64 {
+    if cp < 128 { cp }
+    else if cp >= 160 && cp <= 255 { cp }
+    else if cp == 8364 { 128 }
+    else if cp == 8218 { 130 }
+    else if cp == 8222 { 132 }
+    else if cp == 8230 { 133 }
+    else if cp == 8224 { 134 }
+    else if cp == 8225 { 135 }
+    else if cp == 8240 { 137 }
+    else if cp == 8249 { 139 }
+    else if cp == 8216 { 145 }
+    else if cp == 8217 { 146 }
+    else if cp == 8220 { 147 }
+    else if cp == 8221 { 148 }
+    else if cp == 8211 { 150 }
+    else if cp == 8212 { 151 }
+    else if cp == 8250 { 155 }
+    else { 63 }
+}
+
+fn char_str(b: u64) -> str {
+    let buf = std.bytes.Bytes.new()
+    buf.push_byte(b.to_u8())
+    buf.to_str() ?? ""
+}
+
+fn octal3(v: u64) -> str {
+    "${v / 64}${(v / 8) % 8}${v % 8}"
+}
+
+// Decode a hex string (whitespace ignored) into bytes. Handy for
+// embedding small images in source.
+pub fn bytes_from_hex(s: str) -> Result<Vec<u8>, str> {
+    let digits = Vec.new<u64>()
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let b = s.byte(i)
+        if b == 32 || b == 10 || b == 13 || b == 9 {
+            i = i + 1
+            continue
+        }
+        let v = hex_val(b)
+        if v < 0 { return .Err("invalid hex digit") }
+        digits.push(v.to_u64())
+        i = i + 1
+    }
+    if digits.len() % 2 == 1 { return .Err("odd number of hex digits") }
+    let out = Vec.new<u8>()
+    let j: u64 = 0
+    loop {
+        if j >= digits.len() { break }
+        out.push((digits[j] * 16 + digits[j + 1]).to_u8())
+        j = j + 2
+    }
+    .Ok(out)
+}
+
+fn hex_val(b: u8) -> i64 {
+    if b >= 48 && b <= 57 { (b - 48).to_i64() }
+    else if b >= 97 && b <= 102 { (b - 87).to_i64() }
+    else if b >= 65 && b <= 70 { (b - 55).to_i64() }
+    else { -1 }
+}
+
+// ---------- parser ----------
+
+pub struct PdfInfo {
+    version: str = "",
+    page_count: u64 = 0,
+    title: str = "",
+    author: str = "",
+    subject: str = "",
+    keywords: str = "",
+    creator: str = "",
+    producer: str = "",
+}
+
+fn find_bytes(data: Vec<u8>, pat: str, from: u64) -> Option<u64> {
+    if pat.is_empty() || data.len() < pat.len() { return .None }
+    let i = from
+    loop {
+        if i + pat.len() > data.len() { return .None }
+        let ok = true
+        let j: u64 = 0
+        loop {
+            if j >= pat.len() { break }
+            if data[i + j] != pat.byte(j) { ok = false; break }
+            j = j + 1
+        }
+        if ok { return .Some(i) }
+        i = i + 1
+    }
+}
+
+fn find_last(data: Vec<u8>, pat: str) -> Option<u64> {
+    let last: u64 = 0
+    let found = false
+    let from: u64 = 0
+    loop {
+        let hit = find_bytes(data, pat, from)
+        match hit {
+            .None => break,
+            .Some(pos) => {
+                last = pos
+                found = true
+                from = pos + 1
+            },
+        }
+    }
+    if found { .Some(last) } else { .None }
+}
+
+fn starts_at(data: Vec<u8>, at: u64, pat: str) -> bool {
+    if at + pat.len() > data.len() { return false }
+    let j: u64 = 0
+    loop {
+        if j >= pat.len() { break }
+        if data[at + j] != pat.byte(j) { return false }
+        j = j + 1
+    }
+    true
+}
+
+fn skip_ws(data: Vec<u8>, at: u64) -> u64 {
+    let i = at
+    loop {
+        if i >= data.len() { break }
+        let b = data[i]
+        if b == 32 || b == 10 || b == 13 || b == 9 || b == 0 || b == 12 {
+            i = i + 1
+        } else { break }
+    }
+    i
+}
+
+fn parse_uint_at(data: Vec<u8>, at: u64) -> (u64, u64) {
+    let i = skip_ws(data, at)
+    let v: u64 = 0
+    let seen = false
+    loop {
+        if i >= data.len() { break }
+        let b = data[i]
+        if b < 48 || b > 57 { break }
+        v = v * 10 + (b - 48).to_u64()
+        seen = true
+        i = i + 1
+    }
+    if seen { (v, i) } else { (0, at) }
+}
+
+fn slice_str(data: Vec<u8>, from: u64, to: u64) -> str {
+    let buf = std.bytes.Bytes.new()
+    let i = from
+    loop {
+        if i >= to || i >= data.len() { break }
+        buf.push_byte(data[i])
+        i = i + 1
+    }
+    buf.to_str() ?? ""
+}
+
+// Parse a PDF literal string starting at the "(" byte; returns the
+// decoded bytes and the offset just past the closing ")".
+fn parse_literal(data: Vec<u8>, at: u64) -> (Vec<u8>, u64) {
+    let out = Vec.new<u8>()
+    let i = at + 1
+    let depth: u64 = 1
+    loop {
+        if i >= data.len() { break }
+        let b = data[i]
+        if b == 92 && i + 1 < data.len() {
+            let e = data[i + 1]
+            if e == 110 { out.push(10); i = i + 2 }
+            else if e == 114 { out.push(13); i = i + 2 }
+            else if e == 116 { out.push(9); i = i + 2 }
+            else if e == 98 { out.push(8); i = i + 2 }
+            else if e == 102 { out.push(12); i = i + 2 }
+            else if e == 40 || e == 41 || e == 92 { out.push(e); i = i + 2 }
+            else if e >= 48 && e <= 55 {
+                let v: u64 = (e - 48).to_u64()
+                let adv: u64 = 2
+                let k: u64 = 0
+                loop {
+                    if k >= 2 { break }
+                    if i + adv >= data.len() { break }
+                    let d = data[i + adv]
+                    if d < 48 || d > 55 { break }
+                    v = v * 8 + (d - 48).to_u64()
+                    adv = adv + 1
+                    k = k + 1
+                }
+                out.push((v % 256).to_u8())
+                i = i + adv
+            } else if e == 10 {
+                i = i + 2
+            } else if e == 13 {
+                i = i + 2
+                if i < data.len() && data[i] == 10 { i = i + 1 }
+            } else {
+                out.push(e)
+                i = i + 2
+            }
+            continue
+        }
+        if b == 40 { depth = depth + 1; out.push(b); i = i + 1; continue }
+        if b == 41 {
+            depth = depth - 1
+            i = i + 1
+            if depth == 0 { break }
+            out.push(b)
+            continue
+        }
+        out.push(b)
+        i = i + 1
+    }
+    (out, i)
+}
+
+fn parse_hex_string(data: Vec<u8>, at: u64) -> (Vec<u8>, u64) {
+    let digits = Vec.new<u64>()
+    let i = at + 1
+    loop {
+        if i >= data.len() { break }
+        let b = data[i]
+        if b == 62 { i = i + 1; break }
+        let v = hex_val(b)
+        if v >= 0 { digits.push(v.to_u64()) }
+        i = i + 1
+    }
+    if digits.len() % 2 == 1 { digits.push(0) }
+    let out = Vec.new<u8>()
+    let j: u64 = 0
+    loop {
+        if j >= digits.len() { break }
+        out.push((digits[j] * 16 + digits[j + 1]).to_u8())
+        j = j + 2
+    }
+    (out, i)
+}
+
+// Decode PDF text bytes: UTF-16BE when a BOM leads, otherwise
+// WinAnsi/Latin-1 bytes widened to UTF-8.
+fn decode_pdf_text(bs: Vec<u8>) -> str {
+    let buf = std.bytes.Bytes.new()
+    if bs.len() >= 2 && bs[0] == 254 && bs[1] == 255 {
+        let i: u64 = 2
+        loop {
+            if i + 1 >= bs.len() { break }
+            let cp = bs[i].to_u64() * 256 + bs[i + 1].to_u64()
+            push_utf8(mut buf, cp)
+            i = i + 2
+        }
+    } else {
+        for b in bs { push_utf8(mut buf, b.to_u64()) }
+    }
+    buf.to_str() ?? ""
+}
+
+fn push_utf8(mut buf: std.bytes.Bytes, cp: u64) {
+    if cp < 128 {
+        buf.push_byte(cp.to_u8())
+    } else if cp < 2048 {
+        buf.push_byte((192 + cp / 64).to_u8())
+        buf.push_byte((128 + cp % 64).to_u8())
+    } else {
+        buf.push_byte((224 + cp / 4096).to_u8())
+        buf.push_byte((128 + (cp / 64) % 64).to_u8())
+        buf.push_byte((128 + cp % 64).to_u8())
+    }
+}
+
+fn info_field(data: Vec<u8>, from: u64, to: u64, key: str) -> str {
+    let hit = find_bytes(data, key, from)
+    match hit {
+        .None => "",
+        .Some(pos) => {
+            if pos >= to { return "" }
+            let at = skip_ws(data, pos + key.len())
+            if at < data.len() && data[at] == 40 {
+                let (bs, _end) = parse_literal(data, at)
+                decode_pdf_text(bs)
+            } else if at < data.len() && data[at] == 60 {
+                let (bs, _end) = parse_hex_string(data, at)
+                decode_pdf_text(bs)
+            } else {
+                ""
+            }
+        },
+    }
+}
+
+fn count_pages(data: Vec<u8>) -> u64 {
+    // Prefer the page-tree /Count.
+    let from: u64 = 0
+    loop {
+        let hit = find_bytes(data, "/Type", from)
+        match hit {
+            .None => break,
+            .Some(pos) => {
+                let at = skip_ws(data, pos + 5)
+                if starts_at(data, at, "/Pages") {
+                    let chit = find_bytes(data, "/Count", pos)
+                    match chit {
+                        .Some(cpos) => {
+                            let (v, _e) = parse_uint_at(data, cpos + 6)
+                            if v > 0 { return v }
+                        },
+                        .None => {},
+                    }
+                }
+                from = pos + 5
+            },
+        }
+    }
+    // Fall back to counting page objects.
+    let count: u64 = 0
+    let from2: u64 = 0
+    loop {
+        let hit = find_bytes(data, "/Type", from2)
+        match hit {
+            .None => break,
+            .Some(pos) => {
+                let at = skip_ws(data, pos + 5)
+                if starts_at(data, at, "/Page") && !starts_at(data, at, "/Pages") {
+                    count = count + 1
+                }
+                from2 = pos + 5
+            },
+        }
+    }
+    count
+}
+
+// Parse header, page count, and document-info metadata. Metadata is
+// read from the trailer's /Info object when one is referenced, and
+// from the whole file otherwise.
+pub fn parse(data: Vec<u8>) -> Result<PdfInfo, str> {
+    if data.len() < 8 || !starts_at(data, 0, "%PDF-") {
+        return .Err("not a PDF: bad header")
+    }
+    let info = PdfInfo {}
+    info.version = slice_str(data, 5, 8)
+    info.page_count = count_pages(data)
+
+    let from: u64 = 0
+    let to = data.len()
+    let trailer = find_last(data, "trailer")
+    match trailer {
+        .Some(tpos) => {
+            let ihit = find_bytes(data, "/Info", tpos)
+            match ihit {
+                .Some(ipos) => {
+                    let (num, _e) = parse_uint_at(data, ipos + 5)
+                    if num > 0 {
+                        let ohit = find_bytes(data, "${num} 0 obj", 0)
+                        match ohit {
+                            .Some(opos) => {
+                                from = opos
+                                let ehit = find_bytes(data, "endobj", opos)
+                                match ehit {
+                                    .Some(epos) => { to = epos },
+                                    .None => {},
+                                }
+                            },
+                            .None => {},
+                        }
+                    }
+                },
+                .None => {},
+            }
+        },
+        .None => {},
+    }
+
+    info.title = info_field(data, from, to, "/Title")
+    info.author = info_field(data, from, to, "/Author")
+    info.subject = info_field(data, from, to, "/Subject")
+    info.keywords = info_field(data, from, to, "/Keywords")
+    info.creator = info_field(data, from, to, "/Creator")
+    info.producer = info_field(data, from, to, "/Producer")
+    .Ok(info)
+}
+
+pub fn parse_file(path: str) -> Result<PdfInfo, str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let data = std.sys.Fs.read(path)?
+    parse(data)
+}
+
+// Structural check: header, EOF marker, startxref pointing at the
+// xref table, and every in-use xref offset landing exactly on its
+// "N 0 obj" header.
+pub fn validate(data: Vec<u8>) -> Result<bool, str> {
+    if data.len() < 8 || !starts_at(data, 0, "%PDF-") {
+        return .Err("bad header")
+    }
+    let eof = find_last(data, "%%EOF")
+    if eof is .None { return .Err("EOF marker not found") }
+    let sx = find_last(data, "startxref")
+    let sx_pos = match sx {
+        .None => return .Err("startxref not found"),
+        .Some(p) => p,
+    }
+    let (xref_at, _e) = parse_uint_at(data, sx_pos + 9)
+    if !starts_at(data, xref_at, "xref") {
+        return .Err("startxref does not point at the xref table")
+    }
+    let at = skip_ws(data, xref_at + 4)
+    let (first, e1) = parse_uint_at(data, at)
+    let (count, e2) = parse_uint_at(data, e1)
+    if count == 0 { return .Err("empty xref table") }
+    let entry = skip_ws(data, e2)
+    let i: u64 = 0
+    loop {
+        if i >= count { break }
+        if entry + 20 > data.len() { return .Err("truncated xref table") }
+        let (offset, _oe) = parse_uint_at(data, entry)
+        let kind = data[entry + 17]
+        let obj_num = first + i
+        if kind == 110 {
+            if !starts_at(data, offset, "${obj_num} 0 obj") {
+                return .Err("xref offset for object ${obj_num} is wrong")
+            }
+        }
+        entry = entry + 20
+        i = i + 1
+    }
+    .Ok(true)
+}

@@ -1,0 +1,63 @@
+namespace bloodstack_pdf
+
+// Runnable example: builds a two-page sample.pdf in the current
+// directory, then parses it back and prints what the parser found.
+
+const SAMPLE_JPEG_HEX: str = "ffd8ffe000104a46494600010100000100010000ffdb0043000302020302020303030304030304050805050404050a070706080c0a0c0c0b0a0b0b0d0e12100d0e110e0b0b1016101113141515150c0f171816141812141514ffdb00430103040405040509050509140d0b0d1414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414ffc00011080008000803012200021101031101ffc4001f0000010501010101010100000000000000000102030405060708090a0bffc400b5100002010303020403050504040000017d01020300041105122131410613516107227114328191a1082342b1c11552d1f02433627282090a161718191a25262728292a3435363738393a434445464748494a535455565758595a636465666768696a737475767778797a838485868788898a92939495969798999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5d6d7d8d9dae1e2e3e4e5e6e7e8e9eaf1f2f3f4f5f6f7f8f9faffc4001f0100030101010101010101010000000000000102030405060708090a0bffc400b51100020102040403040705040400010277000102031104052131061241510761711322328108144291a1b1c109233352f0156272d10a162434e125f11718191a262728292a35363738393a434445464748494a535455565758595a636465666768696a737475767778797a82838485868788898a92939495969798999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5d6d7d8d9dae2e3e4e5e6e7e8e9eaf2f3f4f5f6f7f8f9faffda000c03010002110311003f00cfa28a2bf9d0febb3fffd9"
+
+pub fn main() needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let doc = Document.new()
+    doc.set_title("Sample (pure Blood)")
+    doc.set_author("bloodstack-pdf example")
+    doc.set_subject("Text, shapes, and an embedded JPEG")
+    doc.set_keywords("pdf, blood, example")
+
+    let p1 = Page.a4()
+    p1.rect_fill(0.0, 742.0, 595.28, 100.0, rgb(0.12, 0.14, 0.2))
+    p1.text(48.0, 790.0, .HelveticaBold, 26.0, white(), "bloodstack-pdf")
+    p1.text(48.0, 764.0, .Helvetica, 12.0, rgb(0.8, 0.85, 0.95), "A PDF written in pure Blood — no FFI, no dependencies.")
+    p1.text_block(48.0, 700.0, .TimesRoman, 12.0, 17.0, black(),
+        "Core fonts, lines, rectangles and circles are drawn with\nplain PDF operators. Parentheses (like these) and a\nbackslash \\ are escaped automatically.")
+    p1.line(48.0, 640.0, 547.0, 640.0, 1.5, orange())
+    p1.rect_fill_stroke(48.0, 540.0, 150.0, 80.0, 2.0, rgb(1.0, 0.9, 0.8), orange())
+    p1.circle_fill(300.0, 580.0, 42.0, blue())
+    p1.circle_stroke(420.0, 580.0, 42.0, 2.0, red())
+    p1.text(48.0, 520.0, .Courier, 10.0, gray(0.35), "Courier 10pt — monospaced core font")
+    let jpeg = match bytes_from_hex(SAMPLE_JPEG_HEX) {
+        .Ok(v) => v,
+        .Err(_) => Vec.new<u8>(),
+    }
+    let placed = p1.image(jpeg, 48.0, 400.0, 96.0, 96.0)
+    if placed is .Err(msg) {
+        std.sys.Stdio.write_out("image error: ${msg}\n")?
+    }
+    p1.text(156.0, 440.0, .HelveticaOblique, 11.0, black(), "An 8x8 JPEG, embedded as DCTDecode and scaled up.")
+    doc.add_page(p1)
+
+    let p2 = Page.letter()
+    p2.text_centered(306.0, 720.0, .HelveticaBold, 18.0, black(), "Page two (US Letter)")
+    p2.text_block(72.0, 680.0, .Helvetica, 12.0, 18.0, black(),
+        "Every page carries its own size, fonts and images.\nThe cross-reference table is computed from the final\nbytes, so offsets land exactly on each object.")
+    let i: u64 = 0
+    loop {
+        if i >= 5 { break }
+        let y = 560.0 - i.to_f64() * 28.0
+        p2.rect_fill(72.0, y, 60.0 + i.to_f64() * 70.0, 16.0, rgb(0.2 + i.to_f64() * 0.15, 0.45, 0.8 - i.to_f64() * 0.12))
+        i = i + 1
+    }
+    doc.add_page(p2)
+
+    doc.save("sample.pdf")?
+    let bytes = doc.to_bytes()
+    let valid = match validate(bytes) {
+        .Ok(_) => "valid",
+        .Err(m) => "invalid: ${m}",
+    }
+    let info = match parse(bytes) {
+        .Ok(v) => v,
+        .Err(_) => PdfInfo {},
+    }
+    std.sys.Stdio.write_out("wrote sample.pdf (${bytes.len()} bytes, ${valid})\n")?
+    std.sys.Stdio.write_out("version ${info.version}, ${info.page_count} pages\n")?
+    std.sys.Stdio.write_out("title: ${info.title}\nauthor: ${info.author}\nsubject: ${info.subject}\n")?
+}

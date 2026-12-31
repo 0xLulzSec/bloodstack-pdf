@@ -1,0 +1,166 @@
+# bloodstack-pdf
+
+A PDF writer and basic parser in **pure Blood Lang**. Multi-page
+documents, the 14 core fonts, text, lines, rectangles, circles, and
+JPEG images embedded as `DCTDecode` XObjects. No FFI, no
+dependencies: one Blood package, one binary.
+
+Output is PDF 1.4 with a classic cross-reference table. Object
+offsets are computed from the assembled bytes, so every xref entry
+lands exactly on its `N 0 obj` header — the test suite verifies
+this, including for a 25-page document.
+
+## Install
+
+```bash
+blood pkg add github:0xLulzSec/bloodstack-pdf@v0.1.0 --name bloodstack_pdf
+```
+
+Or vendor the package and add it as a path dependency in
+`package.blood`.
+
+## Quick start
+
+```blood
+namespace app
+
+pub fn main() needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let doc = bloodstack_pdf.Document.new()
+    doc.set_title("Quarterly report")
+    doc.set_author("Ana")
+
+    let page = bloodstack_pdf.Page.a4()
+    page.text(48.0, 790.0, .HelveticaBold, 22.0, bloodstack_pdf.black(), "Quarterly report")
+    page.line(48.0, 772.0, 547.0, 772.0, 1.5, bloodstack_pdf.orange())
+    page.text_block(48.0, 740.0, .TimesRoman, 12.0, 17.0, bloodstack_pdf.black(),
+        "Revenue grew in every region.\nDetails follow on page two.")
+    doc.add_page(page)
+
+    doc.save("report.pdf")?
+    std.sys.Stdio.write_out("wrote report.pdf\n")?
+}
+```
+
+Coordinates are PDF points (1/72 inch), origin at the bottom-left
+of the page, y growing upward. Text positions give the baseline.
+
+## Pages
+
+| Constructor | Size (pt) |
+|---|---|
+| `Page.a4()` | 595.28 × 841.89 |
+| `Page.letter()` | 612 × 792 |
+| `Page.a5()` | 419.53 × 595.28 |
+| `Page.legal()` | 612 × 1008 |
+| `Page.new(w, h)` | custom |
+
+A document with no pages still serializes to a valid file with one
+blank A4 page.
+
+## Text and fonts
+
+All 14 core fonts are available as `Font` variants — no font files
+to embed, every reader supplies them:
+
+`.Helvetica`, `.HelveticaBold`, `.HelveticaOblique`,
+`.HelveticaBoldOblique`, `.TimesRoman`, `.TimesBold`, `.TimesItalic`,
+`.TimesBoldItalic`, `.Courier`, `.CourierBold`, `.CourierOblique`,
+`.CourierBoldOblique`, `.Symbol`, `.ZapfDingbats`.
+
+Only fonts a page actually uses are declared in its resources.
+
+```blood
+page.text(x, y, font, size, color, "one line")
+page.text_centered(cx, y, font, size, color, "centered on cx")
+page.text_block(x, y, font, size, leading, color, "line one\nline two")
+```
+
+Parentheses and backslashes are escaped automatically. Text is
+encoded as WinAnsi: Latin-1 characters (é, ü, ñ, …) and common
+typographic punctuation (—, –, “ ”, ‘ ’, …) map to their WinAnsi
+slots; other code points render as `?`.
+
+`text_width(font, size, s)` estimates rendered width in points —
+exact for Courier, a per-character average for the proportional
+families, enough for centering and rough layout.
+
+## Shapes and color
+
+```blood
+page.line(x1, y1, x2, y2, width, color)
+page.rect_stroke(x, y, w, h, width, color)
+page.rect_fill(x, y, w, h, color)
+page.rect_fill_stroke(x, y, w, h, width, fill, stroke)
+page.circle_stroke(cx, cy, r, width, color)
+page.circle_fill(cx, cy, r, color)
+```
+
+Colors are `rgb(r, g, b)` with components in `0.0..1.0` (clamped),
+plus `gray(v)`, `black()`, `white()`, `red()`, `green()`, `blue()`
+and `orange()`.
+
+## Images
+
+JPEG bytes embed directly — the compressed stream is copied into
+the file untouched as a `DCTDecode` XObject, so embedding costs no
+re-encoding:
+
+```blood
+let placed = page.image(jpeg_bytes, x, y, width, height)
+```
+
+The image is scaled to the given rectangle. Pixel dimensions and
+component count come from the JPEG frame segment (`jpeg_info`
+exposes them); gray, RGB and CMYK JPEGs map to `DeviceGray`,
+`DeviceRGB` and `DeviceCMYK`. Invalid JPEG data returns an error
+instead of producing a broken file. `bytes_from_hex` decodes hex
+strings, handy for embedding small images in source.
+
+## Metadata and output
+
+```blood
+doc.set_title("...")     doc.set_subject("...")
+doc.set_author("...")    doc.set_keywords("...")
+doc.set_creator("...")   // producer defaults to bloodstack-pdf
+let bytes = doc.to_bytes()
+doc.save("out.pdf")?     // needs { std.sys.Fs }
+```
+
+## Parsing
+
+`parse(bytes)` reads back the essentials of an existing PDF:
+
+```blood
+let info = bloodstack_pdf.parse(bytes)   // Result<PdfInfo, str>
+// info.version, info.page_count
+// info.title, info.author, info.subject,
+// info.keywords, info.creator, info.producer
+```
+
+Page count comes from the page tree's `/Count`, falling back to
+counting page objects. Metadata is read from the trailer's `/Info`
+object; literal and hex strings are both decoded, including
+UTF-16BE values with a byte-order mark. `parse_file(path)` does the
+same from disk.
+
+`validate(bytes)` checks structure: header, EOF marker, `startxref`
+pointing at the xref table, and every in-use xref offset landing
+exactly on its object header.
+
+The parser covers classic xref-table files. It does not decode
+object streams or xref streams, and it does not extract page text.
+
+## Development
+
+```bash
+blood check
+blood test    # 18 tests
+cd examples && blood run     # writes sample.pdf (2 pages, shapes + JPEG) and parses it back
+```
+
+Requires Blood 0.0.28+. Blood is pre-alpha; APIs may change with
+the language.
+
+## License
+
+MIT.

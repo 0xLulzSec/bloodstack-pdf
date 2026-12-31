@@ -1,0 +1,208 @@
+namespace bloodstack_pdf
+
+fn sample_doc() -> Document {
+    let doc = Document.new()
+    doc.set_title("Report (Q1) \\ final")
+    doc.set_author("Ana")
+    doc.set_subject("Quarterly numbers")
+    doc.set_keywords("report, q1")
+    let p = Page.a4()
+    p.text(48.0, 790.0, .HelveticaBold, 20.0, black(), "Hello (PDF)")
+    p.text_block(48.0, 750.0, .TimesRoman, 12.0, 16.0, black(), "line one\nline two")
+    p.line(48.0, 700.0, 547.0, 700.0, 1.0, orange())
+    p.rect_fill_stroke(48.0, 600.0, 200.0, 60.0, 1.5, white(), blue())
+    p.circle_stroke(400.0, 630.0, 30.0, 1.0, red())
+    doc.add_page(p)
+    let p2 = Page.letter()
+    p2.text_centered(306.0, 720.0, .Courier, 12.0, gray(0.3), "page two")
+    doc.add_page(p2)
+    doc
+}
+
+fn as_str(data: Vec<u8>) -> str {
+    let buf = std.bytes.Bytes.new()
+    for b in data {
+        if b < 128 { buf.push_byte(b) } else { buf.push_byte(63) }
+    }
+    buf.to_str() ?? ""
+}
+
+fn tiny_jpeg() -> Vec<u8> {
+    match bytes_from_hex("ffd8ffe000104a46494600010100000100010000ffdb0043000302020302020303030304030304050805050404050a070706080c0a0c0c0b0a0b0b0d0e12100d0e110e0b0b1016101113141515150c0f171816141812141514ffdb00430103040405040509050509140d0b0d1414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414ffc00011080008000803012200021101031101ffc4001f0000010501010101010100000000000000000102030405060708090a0bffc400b5100002010303020403050504040000017d01020300041105122131410613516107227114328191a1082342b1c11552d1f02433627282090a161718191a25262728292a3435363738393a434445464748494a535455565758595a636465666768696a737475767778797a838485868788898a92939495969798999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5d6d7d8d9dae1e2e3e4e5e6e7e8e9eaf1f2f3f4f5f6f7f8f9faffc4001f0100030101010101010101010000000000000102030405060708090a0bffc400b51100020102040403040705040400010277000102031104052131061241510761711322328108144291a1b1c109233352f0156272d10a162434e125f11718191a262728292a35363738393a434445464748494a535455565758595a636465666768696a737475767778797a82838485868788898a92939495969798999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5d6d7d8d9dae2e3e4e5e6e7e8e9eaf2f3f4f5f6f7f8f9faffda000c03010002110311003f00cfa28a2bf9d0febb3fffd9") {
+        .Ok(v) => v,
+        .Err(_) => Vec.new<u8>(),
+    }
+}
+
+test "header and eof" {
+    let s = as_str(sample_doc().to_bytes())
+    assert s.starts_with("%PDF-1.4")
+    assert s.contains("%%EOF")
+    assert s.contains("/Type /Catalog")
+    assert s.contains("/Count 2")
+}
+
+test "xref offsets land on objects" {
+    let data = sample_doc().to_bytes()
+    assert validate(data) is .Ok(true)
+}
+
+test "xref entries are 20 bytes" {
+    let data = sample_doc().to_bytes()
+    let s = as_str(data)
+    assert s.contains("0000000000 65535 f \n")
+    assert s.contains(" 00000 n \n")
+    assert s.contains("trailer\n<< /Size ")
+    assert s.contains("/Root 1 0 R /Info 3 0 R")
+}
+
+test "validate rejects corrupt offset" {
+    let data = sample_doc().to_bytes()
+    // Flip a digit inside the first in-use xref entry.
+    let hit = find_bytes(data, "00000 n", 0)
+    assert hit is .Some(_)
+    let pos = match hit { .Some(p) => p, .None => 0 }
+    data[pos - 11] = 57
+    assert validate(data) is .Err(_)
+}
+
+test "validate rejects non-pdf" {
+    assert validate(bytes_of("hello")) is .Err(_)
+    assert parse(bytes_of("hello")) is .Err(_)
+}
+
+test "fonts embedded once each" {
+    let s = as_str(sample_doc().to_bytes())
+    assert s.contains("/BaseFont /Helvetica-Bold")
+    assert s.contains("/BaseFont /Times-Roman")
+    assert s.contains("/BaseFont /Courier")
+    assert s.contains("/Encoding /WinAnsiEncoding")
+    assert !s.contains("/BaseFont /Symbol")
+}
+
+test "text escaped in content stream" {
+    let s = as_str(sample_doc().to_bytes())
+    assert s.contains("(Hello \\(PDF\\)) Tj")
+    assert escape_text("a(b)c\\d") == "a\\(b\\)c\\\\d"
+    assert escape_text("café") == "caf\\351"
+    assert escape_text("a—b") == "a\\227b"
+}
+
+test "content length matches stream" {
+    let doc = Document.new()
+    let p = Page.a4()
+    p.text(10.0, 10.0, .Helvetica, 12.0, black(), "hi")
+    doc.add_page(p)
+    let data = doc.to_bytes()
+    let hit = find_bytes(data, "/Length ", 0)
+    let pos = match hit { .Some(v) => v, .None => 0 }
+    let (declared, _e) = parse_uint_at(data, pos + 8)
+    let shit = find_bytes(data, "stream\n", pos)
+    let spos = match shit { .Some(v) => v + 7, .None => 0 }
+    let ehit = find_bytes(data, "endstream", spos)
+    let epos = match ehit { .Some(v) => v, .None => 0 }
+    assert declared == epos - spos
+}
+
+test "metadata round trip" {
+    let r = parse(sample_doc().to_bytes())
+    assert r is .Ok(_)
+    let info = match r { .Ok(v) => v, .Err(_) => PdfInfo {} }
+    assert info.version == "1.4"
+    assert info.page_count == 2
+    assert info.title == "Report (Q1) \\ final"
+    assert info.author == "Ana"
+    assert info.subject == "Quarterly numbers"
+    assert info.keywords == "report, q1"
+    assert info.creator == "bloodstack-pdf"
+    assert info.producer == "bloodstack-pdf"
+}
+
+test "empty document gets one blank page" {
+    let data = Document.new().to_bytes()
+    assert validate(data) is .Ok(true)
+    let info = match parse(data) { .Ok(v) => v, .Err(_) => PdfInfo {} }
+    assert info.page_count == 1
+}
+
+test "jpeg info" {
+    let r = jpeg_info(tiny_jpeg())
+    assert r is .Ok((8, 8, 3))
+    assert jpeg_info(bytes_of("not a jpeg")) is .Err(_)
+    assert jpeg_info(Vec.new<u8>()) is .Err(_)
+}
+
+test "jpeg embedded as xobject" {
+    let doc = Document.new()
+    let p = Page.a4()
+    assert p.image(tiny_jpeg(), 48.0, 600.0, 96.0, 96.0) is .Ok(())
+    assert p.image(bytes_of("junk"), 0.0, 0.0, 10.0, 10.0) is .Err(_)
+    doc.add_page(p)
+    let data = doc.to_bytes()
+    assert validate(data) is .Ok(true)
+    let s = as_str(data)
+    assert s.contains("/Subtype /Image /Width 8 /Height 8")
+    assert s.contains("/ColorSpace /DeviceRGB")
+    assert s.contains("/Filter /DCTDecode")
+    assert s.contains("/Im1 Do")
+    // The raw JPEG bytes ride inside the stream untouched.
+    assert find_bytes(data, "JFIF", 0) is .Some(_)
+}
+
+test "number formatting" {
+    assert fmt(0.0) == "0"
+    assert fmt(595.28) == "595.28"
+    assert fmt(841.89) == "841.89"
+    assert fmt(1.5) == "1.5"
+    assert fmt(0.125) == "0.125"
+    assert fmt(-2.25) == "-2.25"
+    assert fmt(100.0) == "100"
+    assert fmt(0.0004) == "0"
+}
+
+test "text width courier exact" {
+    assert text_width(.Courier, 12.0, "hello") == 36.0
+    assert text_width(.Helvetica, 10.0, "") == 0.0
+}
+
+test "hex decoding" {
+    assert bytes_from_hex("00ff10") is .Ok(_)
+    assert bytes_from_hex("0") is .Err(_)
+    assert bytes_from_hex("zz") is .Err(_)
+    let v = match bytes_from_hex("de ad") { .Ok(x) => x, .Err(_) => Vec.new<u8>() }
+    assert v.len() == 2 && v[0] == 222 && v[1] == 173
+}
+
+test "parser reads hex and utf16 metadata" {
+    let doc = "%PDF-1.7\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n2 0 obj\n<< /Type /Pages /Kids [4 0 R] /Count 1 >>\nendobj\n3 0 obj\n<< /Title <FEFF00480069> /Author <416E61> >>\nendobj\n4 0 obj\n<< /Type /Page /Parent 2 0 R >>\nendobj\ntrailer\n<< /Size 5 /Root 1 0 R /Info 3 0 R >>\n%%EOF\n"
+    let info = match parse(bytes_of(doc)) { .Ok(v) => v, .Err(_) => PdfInfo {} }
+    assert info.version == "1.7"
+    assert info.page_count == 1
+    assert info.title == "Hi"
+    assert info.author == "Ana"
+}
+
+test "page count falls back to page objects" {
+    let doc = "%PDF-1.4\n1 0 obj\n<< /Type /Page >>\nendobj\n2 0 obj\n<< /Type /Page >>\nendobj\n%%EOF\n"
+    let info = match parse(bytes_of(doc)) { .Ok(v) => v, .Err(_) => PdfInfo {} }
+    assert info.page_count == 2
+}
+
+test "many pages keep xref valid" {
+    let doc = Document.new()
+    doc.set_title("bulk")
+    let i: u64 = 0
+    loop {
+        if i >= 25 { break }
+        let p = Page.a5()
+        p.text(40.0, 520.0, .Helvetica, 14.0, black(), "Page ${i + 1}")
+        p.rect_stroke(40.0, 460.0, 300.0, 40.0, 1.0, green())
+        doc.add_page(p)
+        i = i + 1
+    }
+    let data = doc.to_bytes()
+    assert validate(data) is .Ok(true)
+    let info = match parse(data) { .Ok(v) => v, .Err(_) => PdfInfo {} }
+    assert info.page_count == 25
+    assert info.title == "bulk"
+}
