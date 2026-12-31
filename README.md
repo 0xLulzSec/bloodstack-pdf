@@ -94,7 +94,12 @@ page.text_block(x, y, font, size, leading, color, "line one\nline two")
 Parentheses and backslashes are escaped automatically. Text is
 encoded as WinAnsi: Latin-1 characters (é, ü, ñ, …) and common
 typographic punctuation (—, –, “ ”, ‘ ’, …) map to their WinAnsi
-slots; other code points render as `?`.
+slots; other code points render as `?`. Symbol text maps Greek
+letters and common math symbols to the Symbol encoding, and
+ZapfDingbats takes its pictographic ASCII codes. Drawing calls
+with non-finite (NaN/Inf) or out-of-range geometry are dropped
+instead of emitting invalid operators; page sizes are clamped to
+the PDF user-space limit (14400 pt per side).
 
 `text_width(font, size, s)` estimates rendered width in points —
 exact for Courier, a per-character average for the proportional
@@ -128,9 +133,13 @@ let placed = page.image(jpeg_bytes, x, y, width, height)
 The image is scaled to the given rectangle. Pixel dimensions and
 component count come from the JPEG frame segment (`jpeg_info`
 exposes them); gray, RGB and CMYK JPEGs map to `DeviceGray`,
-`DeviceRGB` and `DeviceCMYK`. Invalid JPEG data returns an error
-instead of producing a broken file. `bytes_from_hex` decodes hex
-strings, handy for embedding small images in source.
+`DeviceRGB` and `DeviceCMYK`. JPEGs are validated whole before
+embedding: 8-bit precision, dimension/pixel caps, Adobe APP14
+transform consistency for CMYK, at least one scan, and an EOI
+that ends the data exactly (trailing payload is rejected, never
+embedded). Invalid JPEG data returns an error instead of
+producing a broken file. `bytes_from_hex` decodes hex strings,
+handy for embedding small images in source.
 
 ## Metadata and output
 
@@ -139,7 +148,7 @@ doc.set_title("...")     doc.set_subject("...")
 doc.set_author("...")    doc.set_keywords("...")
 doc.set_creator("...")   // producer defaults to bloodstack-pdf
 let bytes = doc.to_bytes()
-doc.save("out.pdf")?     // needs { std.sys.Fs }
+doc.save("out.pdf")?     // needs { std.sys.Fs }; atomic replace
 ```
 
 ## Parsing
@@ -153,24 +162,34 @@ let info = bloodstack_pdf.parse(bytes)   // Result<PdfInfo, str>
 // info.keywords, info.creator, info.producer
 ```
 
-Page count comes from the page tree's `/Count`, falling back to
-counting page objects. Metadata is read from the trailer's `/Info`
-object; literal and hex strings are both decoded, including
-UTF-16BE values with a byte-order mark. `parse_file(path)` does the
-same from disk.
+Page count comes from the page tree's `/Count` (exact name token,
+same dictionary, direct integer, overflow-checked), falling back
+to counting page objects outside content streams. Metadata is
+read from the trailer's `/Info` object by exact name token;
+literal, hex, and indirect string values are decoded, including
+UTF-16BE/LE with a byte-order mark and PDFDocEncoding otherwise.
+The writer emits Info values as UTF-16BE, so metadata round-trips
+exactly. Inputs over 64 MiB are rejected; `parse_file(path)`
+checks the file size before reading.
 
-`validate(bytes)` checks structure: header, EOF marker, `startxref`
-pointing at the xref table, and every in-use xref offset landing
-exactly on its object header.
+`validate(bytes)` is a strict gate: header within the first
+1024 bytes, `%%EOF` as the last non-whitespace content,
+overflow-checked `startxref`, every classic xref subsection and
+entry (including generation numbers) landing on its object
+header, trailer `/Size` and a `/Root` that resolves to a catalog,
+and no active-content actions (`/OpenAction`, `/AA`,
+`/JavaScript`, `/JS`, `/Launch`) outside content streams.
+Xref-stream files are checked structurally (`/Type /XRef`,
+`/Size`, `/Root`); their compressed entries are not decoded.
 
-The parser covers classic xref-table files. It does not decode
-object streams or xref streams, and it does not extract page text.
+The parser does not decode object streams (a page tree hidden in
+one reports the fallback count) and does not extract page text.
 
 ## Development
 
 ```bash
 blood check
-blood test    # 20 tests
+blood test    # 29 tests
 cd examples && blood run     # writes sample.pdf (2 pages, shapes + JPEG) and parses it back
 ```
 
