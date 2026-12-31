@@ -12,12 +12,28 @@ this, including for a 25-page document.
 
 ## Install
 
-```bash
-blood pkg add github:0xLulzSec/bloodstack-pdf@v0.1.0 --name bloodstack_pdf
+No release tag exists yet for this package (local development version 0.1.0), so there is no pinned `blood pkg add github:…@vX.Y.Z` install to copy today. Clone the repository next to your project and vendor it as a path dependency in `package.blood`:
+
+```blood
+Dep { name: "bloodstack_pdf", source: .Path { path: "../bloodstack-pdf" }, caps: [] }
 ```
 
-Or vendor the package and add it as a path dependency in
-`package.blood`.
+Path dependencies must be workspace members: put a `workspace.blood`
+at the common ancestor of your project and the clone, declaring both
+(a bare `../bloodstack-pdf` path dependency without it is refused by the
+toolchain):
+
+```blood
+Workspace {
+    members: ["app", "bloodstack-pdf"]
+    toolchain: "0.0.28"
+}
+```
+
+That is, `app/` (your project; replace `app` with its directory name)
+sits next to `bloodstack-pdf/` under that ancestor, and the `Dep` above goes in
+`app/package.blood`. If your layout differs, adjust the member names
+and the `Dep` path together so both still resolve to workspace members.
 
 ## Quick start
 
@@ -154,7 +170,7 @@ object streams or xref streams, and it does not extract page text.
 
 ```bash
 blood check
-blood test    # 18 tests
+blood test    # 20 tests
 cd examples && blood run     # writes sample.pdf (2 pages, shapes + JPEG) and parses it back
 ```
 

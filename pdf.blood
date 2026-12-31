@@ -16,11 +16,16 @@ namespace bloodstack_pdf
 // bottom-left of the page, y growing upward, as in the PDF spec.
 
 // ---------- color ----------
+//
+// Field visibility is explicit pub by design: Color/Image/Page/
+// Document/PdfInfo are plain config/record values consumers build
+// and mutate via struct literals with defaults; none holds a
+// verdict, lease, or secret a forge could bypass.
 
 pub struct Color {
-    r: f64 = 0.0,
-    g: f64 = 0.0,
-    b: f64 = 0.0,
+    pub r: f64 = 0.0,
+    pub g: f64 = 0.0,
+    pub b: f64 = 0.0,
 }
 
 pub fn rgb(r: f64, g: f64, b: f64) -> Color {
@@ -141,10 +146,10 @@ pub fn letter_height() -> f64 { 792.0 }
 // ---------- images ----------
 
 pub struct Image {
-    data: Vec<u8> = [],
-    width_px: u64 = 0,
-    height_px: u64 = 0,
-    components: u64 = 3,
+    pub data: Vec<u8> = [],
+    pub width_px: u64 = 0,
+    pub height_px: u64 = 0,
+    pub components: u64 = 3,
 }
 
 // Read pixel dimensions and component count from a JPEG start-of-frame
@@ -155,14 +160,31 @@ pub fn jpeg_info(data: Vec<u8>) -> Result<(u64, u64, u64), str> {
     }
     let i: u64 = 2
     loop {
-        if i + 4 > data.len() { return .Err("truncated JPEG") }
+        if i + 2 > data.len() { return .Err("truncated JPEG") }
         if data[i] != 255 { return .Err("corrupt JPEG segment") }
-        let marker = data[i + 1]
+        // Fill bytes: any number of 0xFF may precede a marker code
+        // (ITU T.81 B.1.1.2); FF FF FF C0 is a frame segment, not
+        // a segment whose length is read from the fill.
+        let marker_at = i + 1
+        loop {
+            if marker_at >= data.len() { return .Err("truncated JPEG") }
+            if data[marker_at] != 255 { break }
+            marker_at = marker_at + 1
+        }
+        let marker = data[marker_at]
+        i = marker_at - 1
+        if marker == 0 { return .Err("corrupt JPEG segment") }
         if marker == 216 || marker == 1 || (marker >= 208 && marker <= 215) {
             i = i + 2
             continue
         }
-        if marker == 217 { return .Err("JPEG has no frame segment") }
+        // EOI or SOS before any SOF: entropy data follows SOS, and
+        // scanning it for a frame segment would find marker-shaped
+        // bytes inside compressed data.
+        if marker == 217 || marker == 218 {
+            return .Err("JPEG has no frame segment")
+        }
+        if i + 4 > data.len() { return .Err("truncated JPEG") }
         let seg_len = data[i + 2].to_u64() * 256 + data[i + 3].to_u64()
         if seg_len < 2 || i + 2 + seg_len > data.len() {
             return .Err("truncated JPEG segment")
@@ -176,7 +198,20 @@ pub fn jpeg_info(data: Vec<u8>) -> Result<(u64, u64, u64), str> {
             if comp != 1 && comp != 3 && comp != 4 {
                 return .Err("unsupported JPEG component count")
             }
+            // SOF length is exactly 8 + 3 per component; a mismatch
+            // means the dimensions were read from a segment that is
+            // not shaped like a frame header.
+            if seg_len != 8 + 3 * comp {
+                return .Err("JPEG frame segment length disagrees with component count")
+            }
             return .Ok((w, h, comp))
+        }
+        // Other SOF types (lossless, arithmetic, hierarchical) are
+        // not DCTDecode-embeddable here; name that instead of
+        // skipping into their segment as if it were metadata.
+        if marker >= 195 && marker <= 207 && marker != 196 &&
+            marker != 200 && marker != 204 {
+            return .Err("unsupported JPEG frame type")
         }
         i = i + 2 + seg_len
     }
@@ -185,11 +220,11 @@ pub fn jpeg_info(data: Vec<u8>) -> Result<(u64, u64, u64), str> {
 // ---------- page ----------
 
 pub struct Page {
-    width: f64 = 595.28,
-    height: f64 = 841.89,
-    content: str = "",
-    fonts_used: Vec<u64> = [],
-    images: Vec<Image> = [],
+    pub width: f64 = 595.28,
+    pub height: f64 = 841.89,
+    pub content: str = "",
+    pub fonts_used: Vec<u64> = [],
+    pub images: Vec<Image> = [],
 }
 
 pub fn Page.new(width: f64, height: f64) -> Page {
@@ -283,13 +318,13 @@ pub fn Page.image(mut p: Page, jpeg: Vec<u8>, x: f64, y: f64, w: f64, h: f64) ->
 // ---------- document ----------
 
 pub struct Document {
-    title: str = "",
-    author: str = "",
-    subject: str = "",
-    keywords: str = "",
-    creator: str = "bloodstack-pdf",
-    producer: str = "bloodstack-pdf",
-    pages: Vec<Page> = [],
+    pub title: str = "",
+    pub author: str = "",
+    pub subject: str = "",
+    pub keywords: str = "",
+    pub creator: str = "bloodstack-pdf",
+    pub producer: str = "bloodstack-pdf",
+    pub pages: Vec<Page> = [],
 }
 
 pub fn Document.new() -> Document { Document {} }
@@ -551,25 +586,75 @@ pub fn escape_text(s: str) -> str {
     out
 }
 
+// Unicode code point -> WinAnsiEncoding byte (PDF 32000 Annex D).
+// The 0x80..0x9F range is typographic punctuation, not the C1
+// controls Latin-1 would suggest; every assigned slot is listed.
 fn winansi_byte(cp: u64) -> u64 {
     if cp < 128 { cp }
     else if cp >= 160 && cp <= 255 { cp }
     else if cp == 8364 { 128 }
     else if cp == 8218 { 130 }
+    else if cp == 402 { 131 }
     else if cp == 8222 { 132 }
     else if cp == 8230 { 133 }
     else if cp == 8224 { 134 }
     else if cp == 8225 { 135 }
+    else if cp == 710 { 136 }
     else if cp == 8240 { 137 }
+    else if cp == 352 { 138 }
     else if cp == 8249 { 139 }
+    else if cp == 338 { 140 }
+    else if cp == 381 { 142 }
     else if cp == 8216 { 145 }
     else if cp == 8217 { 146 }
     else if cp == 8220 { 147 }
     else if cp == 8221 { 148 }
+    else if cp == 8226 { 149 }
     else if cp == 8211 { 150 }
     else if cp == 8212 { 151 }
+    else if cp == 732 { 152 }
+    else if cp == 8482 { 153 }
+    else if cp == 353 { 154 }
     else if cp == 8250 { 155 }
+    else if cp == 339 { 156 }
+    else if cp == 382 { 158 }
+    else if cp == 376 { 159 }
     else { 63 }
+}
+
+// WinAnsiEncoding byte -> Unicode code point, the exact inverse
+// of winansi_byte. Undefined slots (129, 141, 143, 144, 157)
+// become U+FFFD rather than C1 control characters.
+fn winansi_codepoint(b: u64) -> u64 {
+    if b < 128 || b >= 160 { b }
+    else if b == 128 { 8364 }
+    else if b == 130 { 8218 }
+    else if b == 131 { 402 }
+    else if b == 132 { 8222 }
+    else if b == 133 { 8230 }
+    else if b == 134 { 8224 }
+    else if b == 135 { 8225 }
+    else if b == 136 { 710 }
+    else if b == 137 { 8240 }
+    else if b == 138 { 352 }
+    else if b == 139 { 8249 }
+    else if b == 140 { 338 }
+    else if b == 142 { 381 }
+    else if b == 145 { 8216 }
+    else if b == 146 { 8217 }
+    else if b == 147 { 8220 }
+    else if b == 148 { 8221 }
+    else if b == 149 { 8226 }
+    else if b == 150 { 8211 }
+    else if b == 151 { 8212 }
+    else if b == 152 { 732 }
+    else if b == 153 { 8482 }
+    else if b == 154 { 353 }
+    else if b == 155 { 8250 }
+    else if b == 156 { 339 }
+    else if b == 158 { 382 }
+    else if b == 159 { 376 }
+    else { 65533 }
 }
 
 fn char_str(b: u64) -> str {
@@ -620,14 +705,14 @@ fn hex_val(b: u8) -> i64 {
 // ---------- parser ----------
 
 pub struct PdfInfo {
-    version: str = "",
-    page_count: u64 = 0,
-    title: str = "",
-    author: str = "",
-    subject: str = "",
-    keywords: str = "",
-    creator: str = "",
-    producer: str = "",
+    pub version: str = "",
+    pub page_count: u64 = 0,
+    pub title: str = "",
+    pub author: str = "",
+    pub subject: str = "",
+    pub keywords: str = "",
+    pub creator: str = "",
+    pub producer: str = "",
 }
 
 fn find_bytes(data: Vec<u8>, pat: str, from: u64) -> Option<u64> {
@@ -793,8 +878,11 @@ fn parse_hex_string(data: Vec<u8>, at: u64) -> (Vec<u8>, u64) {
     (out, i)
 }
 
-// Decode PDF text bytes: UTF-16BE when a BOM leads, otherwise
-// WinAnsi/Latin-1 bytes widened to UTF-8.
+// Decode PDF text bytes: UTF-16BE when a BOM leads (surrogate
+// pairs combine into astral code points; a lone surrogate becomes
+// U+FFFD instead of invalid UTF-8 that used to erase the whole
+// metadata value), otherwise WinAnsiEncoding bytes widened to
+// UTF-8 through the WinAnsi table, not Latin-1.
 fn decode_pdf_text(bs: Vec<u8>) -> str {
     let buf = std.bytes.Bytes.new()
     if bs.len() >= 2 && bs[0] == 254 && bs[1] == 255 {
@@ -802,11 +890,29 @@ fn decode_pdf_text(bs: Vec<u8>) -> str {
         loop {
             if i + 1 >= bs.len() { break }
             let cp = bs[i].to_u64() * 256 + bs[i + 1].to_u64()
-            push_utf8(mut buf, cp)
+            if cp >= 55296 && cp <= 56319 {
+                // High surrogate: combine with a following low
+                // surrogate, else replacement character (and the
+                // following unit is still decoded on its own).
+                if i + 3 < bs.len() {
+                    let lo = bs[i + 2].to_u64() * 256 + bs[i + 3].to_u64()
+                    if lo >= 56320 && lo <= 57343 {
+                        push_utf8(mut buf,
+                            65536 + (cp - 55296) * 1024 + (lo - 56320))
+                        i = i + 4
+                        continue
+                    }
+                }
+                push_utf8(mut buf, 65533)
+            } else if cp >= 56320 && cp <= 57343 {
+                push_utf8(mut buf, 65533)
+            } else {
+                push_utf8(mut buf, cp)
+            }
             i = i + 2
         }
     } else {
-        for b in bs { push_utf8(mut buf, b.to_u64()) }
+        for b in bs { push_utf8(mut buf, winansi_codepoint(b.to_u64())) }
     }
     buf.to_str() ?? ""
 }
@@ -817,8 +923,13 @@ fn push_utf8(mut buf: std.bytes.Bytes, cp: u64) {
     } else if cp < 2048 {
         buf.push_byte((192 + cp / 64).to_u8())
         buf.push_byte((128 + cp % 64).to_u8())
-    } else {
+    } else if cp < 65536 {
         buf.push_byte((224 + cp / 4096).to_u8())
+        buf.push_byte((128 + (cp / 64) % 64).to_u8())
+        buf.push_byte((128 + cp % 64).to_u8())
+    } else {
+        buf.push_byte((240 + cp / 262144).to_u8())
+        buf.push_byte((128 + (cp / 4096) % 64).to_u8())
         buf.push_byte((128 + (cp / 64) % 64).to_u8())
         buf.push_byte((128 + cp % 64).to_u8())
     }

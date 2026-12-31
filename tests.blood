@@ -206,3 +206,47 @@ test "many pages keep xref valid" {
     assert info.page_count == 25
     assert info.title == "bulk"
 }
+
+test "audit: utf16 surrogate pairs and winansi metadata" {
+    // Title: BOM + surrogate pair (U+1F600) + 'A'; author: lone
+    // high surrogate between letters must not erase the value.
+    let doc = "%PDF-1.7\n3 0 obj\n<< /Title <FEFFD83DDE000041> /Author <FEFF0041D8000042> >>\nendobj\ntrailer\n<< /Info 3 0 R >>\n%%EOF\n"
+    let info = match parse(bytes_of(doc)) { .Ok(v) => v, .Err(_) => PdfInfo {} }
+    assert info.title == "😀A"
+    assert info.author == "A\u{fffd}B"
+    // WinAnsi bytes: 0x80 euro, 0x93/0x94 curly quotes, 0x99 TM.
+    let doc2 = "%PDF-1.7\n3 0 obj\n<< /Title (\\200 \\223hi\\224 \\231) >>\nendobj\ntrailer\n<< /Info 3 0 R >>\n%%EOF\n"
+    let info2 = match parse(bytes_of(doc2)) { .Ok(v) => v, .Err(_) => PdfInfo {} }
+    assert info2.title == "€ “hi” ™"
+    // Encoding side covers the whole WinAnsi punctuation range.
+    assert escape_text("€") == "\\200"
+    assert escape_text("™") == "\\231"
+    assert escape_text("•") == "\\225"
+    assert escape_text("ŠŒŸƒˆ˜") == "\\212\\214\\237\\203\\210\\230"
+}
+
+test "audit: jpeg fill bytes and sos before frame" {
+    let jpeg = tiny_jpeg()
+    // Insert 0xFF fill bytes before the APP0 marker (offset 2 is
+    // FF, 3 is E0): FF FF FF E0 must still parse.
+    let filled = Vec.new<u8>()
+    filled.push(jpeg[0]); filled.push(jpeg[1])
+    filled.push(255); filled.push(255)
+    let i: u64 = 2
+    loop {
+        if i >= jpeg.len() { break }
+        filled.push(jpeg[i])
+        i = i + 1
+    }
+    assert jpeg_info(filled) is .Ok((8, 8, 3))
+    // SOS with no preceding SOF is not a frame to embed.
+    let sos = match bytes_from_hex("ffd8ffda000c03010002110311003f00aabbccffd9") {
+        .Ok(v) => v, .Err(_) => Vec.new<u8>(),
+    }
+    assert jpeg_info(sos) is .Err(_)
+    // SOF length disagreeing with component count.
+    let bad = match bytes_from_hex("ffd8ffc0000b080008000803012200021101") {
+        .Ok(v) => v, .Err(_) => Vec.new<u8>(),
+    }
+    assert jpeg_info(bad) is .Err(_)
+}

@@ -5,6 +5,19 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
 
 ## [Unreleased]
 
+- Audit fix: UTF-16BE metadata surrogate pairs decode to astral
+  characters (lone surrogates become U+FFFD) instead of erasing
+  the whole value; WinAnsi encoding/decoding covers the full
+  0x80..0x9F punctuation table in both directions; `jpeg_info`
+  skips 0xFF fill bytes before marker codes, refuses SOS/EOI
+  before a frame segment, and validates SOF length against the
+  component count.
+
+- Priv-sealing audit: `Color`/`Image`/`Page`/`Document`/`PdfInfo`
+  fields are now explicit `pub` (bare fields were effectively
+  public). No behaviour or API change; these are consumer-built
+  config/record literals, not sealed state.
+
 - Library shape for registry listing (bloodbank): removed `entry` from the
   library manifest, declared `caps: []` (smallest true set; see manifest),
   moved the example program to the `examples/` workspace member, and pinned
