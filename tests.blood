@@ -24,7 +24,7 @@ fn as_str(data: Vec<u8>) -> str {
     for b in data {
         if b < 128 { buf.push_byte(b) } else { buf.push_byte(63) }
     }
-    buf.to_str() ?? ""
+    buf_to_str(buf)
 }
 
 fn tiny_jpeg() -> Vec<u8> {
@@ -214,10 +214,12 @@ test "audit: utf16 surrogate pairs and winansi metadata" {
     let info = match parse(bytes_of(doc)) { .Ok(v) => v, .Err(_) => PdfInfo {} }
     assert info.title == "😀A"
     assert info.author == "A\u{fffd}B"
-    // WinAnsi bytes: 0x80 euro, 0x93/0x94 curly quotes, 0x99 TM.
-    let doc2 = "%PDF-1.7\n3 0 obj\n<< /Title (\\200 \\223hi\\224 \\231) >>\nendobj\ntrailer\n<< /Info 3 0 R >>\n%%EOF\n"
+    // Info text strings are PDFDocEncoding, not WinAnsi:
+    // 0x80 bullet, 0x93/0x94 fi/fl ligatures, 0x99 Z-caron,
+    // 0xA0 euro. (WinAnsi would read these as euro/quotes/TM.)
+    let doc2 = "%PDF-1.7\n3 0 obj\n<< /Title (\\200 \\223\\224 \\231 \\240) >>\nendobj\ntrailer\n<< /Info 3 0 R >>\n%%EOF\n"
     let info2 = match parse(bytes_of(doc2)) { .Ok(v) => v, .Err(_) => PdfInfo {} }
-    assert info2.title == "€ “hi” ™"
+    assert info2.title == "• ﬁﬂ Ž €"
     // Encoding side covers the whole WinAnsi punctuation range.
     assert escape_text("€") == "\\200"
     assert escape_text("™") == "\\231"
@@ -249,4 +251,248 @@ test "audit: jpeg fill bytes and sos before frame" {
         .Ok(v) => v, .Err(_) => Vec.new<u8>(),
     }
     assert jpeg_info(bad) is .Err(_)
+}
+
+fn nan() -> f64 { let z: f64 = 0.0; z / z }
+fn inf() -> f64 { let z: f64 = 0.0; 1.0 / z }
+
+fn hex_bytes(s: str) -> Vec<u8> {
+    match bytes_from_hex(s) { .Ok(v) => v, .Err(_) => Vec.new<u8>() }
+}
+
+test "qc pdf-02 nan inf huge numbers fail closed" {
+    assert fmt(nan()) == "0"
+    assert fmt(inf()) == "1000000000"
+    assert fmt(0.0 - inf()) == "-1000000000"
+    assert fmt(1000000000000000000.0) == "1000000000"
+    assert fmt(-9220000000000000.0) == "-1000000000"
+    let p = Page.new(nan(), inf())
+    assert p.width == a4_width()
+    assert p.height == a4_height()
+    let p2 = Page.new(-5.0, 999999.0)
+    assert p2.width == a4_width()
+    assert p2.height == a4_height()
+    let c = rgb(nan(), inf(), 0.5)
+    assert c.r == 0.0 && c.g == 1.0 && c.b == 0.5
+    let pg = Page.a4()
+    pg.text(0.0, 0.0, .Helvetica, nan(), black(), "x")
+    pg.text(nan(), 0.0, .Helvetica, 12.0, black(), "x")
+    pg.line(0.0, 0.0, inf(), 1.0, 1.0, black())
+    pg.rect_fill(0.0, 0.0, -1.0, 10.0, black())
+    pg.circle_fill(0.0, 0.0, nan(), black())
+    assert pg.ops.is_empty()
+    assert text_width(.Helvetica, nan(), "hello") == 0.0
+    // Forged page dimensions are re-sanitized at serialization.
+    let doc = Document.new()
+    doc.add_page(Page { width: nan(), height: inf() })
+    let data = doc.to_bytes()
+    assert validate(data) is .Ok(true)
+    assert as_str(data).contains("/MediaBox [0 0 595.28 841.89]")
+}
+
+test "qc pdf-01 large text and many ops stay linear and capped" {
+    let buf = std.bytes.Bytes.new()
+    let i: u64 = 0
+    loop {
+        if i >= 2000 { break }
+        buf.push_str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        i = i + 1
+    }
+    let big = buf_to_str(buf)
+    assert big.len() == 200000
+    assert escape_text(big).len() == 200000
+    let doc = Document.new()
+    let p = Page.a4()
+    let j: u64 = 0
+    loop {
+        if j >= 20000 { break }
+        p.line(0.0, 0.0, 100.0, 100.0, 1.0, black())
+        j = j + 1
+    }
+    doc.add_page(p)
+    assert validate(doc.to_bytes()) is .Ok(true)
+}
+
+test "qc pdf-03 jpeg precision sos eoi trailing and pixel caps" {
+    // Decompression bomb header: 65535x65535, no scan.
+    let bomb = hex_bytes("ffd8ffc0001108ffff03ffff012200021101031101ffd9")
+    assert jpeg_info(bomb) is .Err(_)
+    // Frame + EOI but no SOS/scan data.
+    let noscan = hex_bytes("ffd8ffc00011080008000803012200021101031101ffd9")
+    assert jpeg_info(noscan) is .Err(_)
+    // 12-bit precision must not embed as BitsPerComponent 8.
+    let jpeg = tiny_jpeg()
+    let k: u64 = 0
+    loop {
+        if k + 1 >= jpeg.len() { break }
+        if jpeg[k] == 255 && jpeg[k + 1] == 192 {
+            jpeg[k + 4] = 12
+            break
+        }
+        k = k + 1
+    }
+    assert jpeg_info(jpeg) is .Err(_)
+    // Polyglot trailing payload after EOI.
+    let poly = tiny_jpeg()
+    for b in bytes_of("<script>alert(1)</script>") { poly.push(b) }
+    assert jpeg_info(poly) is .Err(_)
+    let pg = Page.a4()
+    assert pg.image(poly, 0.0, 0.0, 10.0, 10.0) is .Err(_)
+    assert pg.images.is_empty()
+    // Dimension cap even with a scan present.
+    let wide = hex_bytes("ffd8ffc00011084001000803012200021101031101ffda000c03010002110311003f00aabbffd9")
+    assert jpeg_info(wide) is .Err(_)
+}
+
+test "qc pdf-03 jpeg app14 cmyk transform" {
+    // 4-component without Adobe APP14: ambiguous inversion.
+    let bare = hex_bytes("ffd8ffc00014080008000804012200021101031101041101ffda000e040100020003000400003f00aabbffd9")
+    assert jpeg_info(bare) is .Err(_)
+    // Same with APP14 transform 0 (CMYK): accepted.
+    let adobe = hex_bytes("ffd8ffee000e41646f626500640000000000ffc00014080008000804012200021101031101041101ffda000e040100020003000400003f00aabbffd9")
+    assert jpeg_info(adobe) is .Ok((8, 8, 4))
+    // APP14 transform 2 on 3 components: inconsistent.
+    let wrong = hex_bytes("ffd8ffee000e41646f626500640000000002ffc00011080008000803012200021101031101ffda000c03010002110311003f00aabbffd9")
+    assert jpeg_info(wrong) is .Err(_)
+}
+
+test "qc pdf-04 count forged overflow and stream text" {
+    // Indirect /Count is not a count; fallback counts 1 page.
+    let doc = "%PDF-1.4\n2 0 obj\n<< /Type /Pages /Kids [4 0 R] /Count 5 0 R >>\nendobj\n4 0 obj\n<< /Type /Page /Parent 2 0 R >>\nendobj\n%%EOF\n"
+    let info = match parse(bytes_of(doc)) { .Ok(v) => v, .Err(_) => PdfInfo {} }
+    assert info.page_count == 1
+    // Overflow /Count must not wrap to a small number.
+    let doc2 = "%PDF-1.4\n2 0 obj\n<< /Type /Pages /Count 18446744073709551617 >>\nendobj\n4 0 obj\n<< /Type /Page >>\nendobj\n%%EOF\n"
+    let info2 = match parse(bytes_of(doc2)) { .Ok(v) => v, .Err(_) => PdfInfo {} }
+    assert info2.page_count == 1
+    // /PageMode is not a page; stream text is not a page.
+    let doc3 = "%PDF-1.4\n1 0 obj\n<< /Type /Catalog /PageMode /UseNone >>\nendobj\n2 0 obj\n<< /Length 30 >>\nstream\n/Type /Page /Type /Pages /Count 99\nendstream\nendobj\n%%EOF\n"
+    let info3 = match parse(bytes_of(doc3)) { .Ok(v) => v, .Err(_) => PdfInfo {} }
+    assert info3.page_count == 0
+    // A later object's /Count does not belong to an earlier
+    // /Pages dict without one.
+    let doc4 = "%PDF-1.4\n2 0 obj\n<< /Type /Pages /Kids [] >>\nendobj\n3 0 obj\n<< /Count 77 >>\nendobj\n4 0 obj\n<< /Type /Page >>\nendobj\n%%EOF\n"
+    let info4 = match parse(bytes_of(doc4)) { .Ok(v) => v, .Err(_) => PdfInfo {} }
+    assert info4.page_count == 1
+    // Many /Type /Pages without /Count: linear, no hang, count 0.
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("%PDF-1.4\n")
+    let i: u64 = 0
+    loop {
+        if i >= 20000 { break }
+        buf.push_str("<< /Type /Pages >>\n")
+        i = i + 1
+    }
+    buf.push_str("%%EOF\n")
+    let info5 = match parse(bytes_of(buf_to_str(buf))) {
+        .Ok(v) => v, .Err(_) => PdfInfo {},
+    }
+    assert info5.page_count == 0
+    // startxref overflow: rejected, no wrap/panic.
+    let doc6 = "%PDF-1.4\n1 0 obj\n<< /Type /Catalog >>\nendobj\nstartxref\n18446744073709551614\n%%EOF\n"
+    assert validate(bytes_of(doc6)) is .Err(_)
+}
+
+test "qc pdf-05 utf16le odd byte and info round trip" {
+    let doc = "%PDF-1.7\n3 0 obj\n<< /Title <FFFE48006900> /Author <FEFF004100> >>\nendobj\ntrailer\n<< /Info 3 0 R >>\n%%EOF\n"
+    let info = match parse(bytes_of(doc)) { .Ok(v) => v, .Err(_) => PdfInfo {} }
+    assert info.title == "Hi"
+    assert info.author == "A\u{fffd}"
+    // Writer Info is UTF-16BE: euro and astral emoji round-trip.
+    let out = Document.new()
+    out.set_title("€ 😀 “q”")
+    out.add_page(Page.a4())
+    let back = match parse(out.to_bytes()) { .Ok(v) => v, .Err(_) => PdfInfo {} }
+    assert back.title == "€ 😀 “q”"
+}
+
+test "qc pdf-06 info field exact token indirect and bounds" {
+    let doc = "%PDF-1.7\n3 0 obj\n<< /TitleX (evil) /Subject (/Title (palsu)) /Title (asli) >>\nendobj\ntrailer\n<< /Info 3 0 R >>\n%%EOF\n"
+    let info = match parse(bytes_of(doc)) { .Ok(v) => v, .Err(_) => PdfInfo {} }
+    assert info.title == "asli"
+    assert info.subject == "/Title (palsu)"
+    // Indirect string value resolves.
+    let doc2 = "%PDF-1.7\n3 0 obj\n<< /Title 5 0 R >>\nendobj\n5 0 obj\n(indirect title)\nendobj\ntrailer\n<< /Info 3 0 R >>\n%%EOF\n"
+    let info2 = match parse(bytes_of(doc2)) { .Ok(v) => v, .Err(_) => PdfInfo {} }
+    assert info2.title == "indirect title"
+    // Dict value is not hex garbage; unterminated literal is
+    // bounded and yields empty, not the rest of the file.
+    let doc3 = "%PDF-1.7\n3 0 obj\n<< /Title << /X 1 >> /Author (unterminated\nendobj\ntrailer\n<< /Info 3 0 R >>\n%%EOF\n"
+    let info3 = match parse(bytes_of(doc3)) { .Ok(v) => v, .Err(_) => PdfInfo {} }
+    assert info3.title == ""
+    assert info3.author == ""
+    // Object 3 is not matched inside object 13.
+    let doc4 = "%PDF-1.7\n13 0 obj\n<< /Title (thirteen) >>\nendobj\n3 0 obj\n<< /Title (three) >>\nendobj\ntrailer\n<< /Info 3 0 R >>\n%%EOF\n"
+    let info4 = match parse(bytes_of(doc4)) { .Ok(v) => v, .Err(_) => PdfInfo {} }
+    assert info4.title == "three"
+}
+
+test "qc pdf-07 validate trailing openaction generation xref stream" {
+    let data = sample_doc().to_bytes()
+    let trailed = data.clone()
+    for b in bytes_of("garbage") { trailed.push(b) }
+    assert validate(trailed) is .Err(_)
+    let newline = data.clone()
+    newline.push(10)
+    assert validate(newline) is .Ok(true)
+    // /AA action in the catalog (same-length mutation keeps
+    // xref offsets valid, so only the action can fail it).
+    let action = data.clone()
+    let hit = find_bytes(action, "/Pages 2 0 R", 0)
+    let pos = match hit { .Some(p) => p, .None => 0 }
+    let repl = bytes_of("/AA 9 0 R   ")
+    let i: u64 = 0
+    loop {
+        if i >= repl.len() { break }
+        action[pos + i] = repl[i]
+        i = i + 1
+    }
+    assert validate(action) is .Err(_)
+    // Generation numbers other than 0 are honored.
+    let gen = data.clone()
+    let ohit = find_bytes(gen, "1 0 obj", 0)
+    let opos = match ohit { .Some(p) => p, .None => 0 }
+    gen[opos + 2] = 51
+    let rhit = find_bytes(gen, "/Root 1 0 R", 0)
+    let rpos = match rhit { .Some(p) => p, .None => 0 }
+    gen[rpos + 8] = 51
+    let xhit = find_bytes(gen, "00000 n", 0)
+    let xpos = match xhit { .Some(p) => p, .None => 0 }
+    gen[xpos + 4] = 51
+    assert validate(gen) is .Ok(true)
+    // Leading garbage is accepted by parse.
+    let lead = bytes_of("junk junk\n")
+    for b in data { lead.push(b) }
+    let info = match parse(lead) { .Ok(v) => v, .Err(_) => PdfInfo {} }
+    assert info.page_count == 2
+    // Xref-stream document validates structurally.
+    let head = "%PDF-1.5\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n2 0 obj\n<< /Type /Pages /Kids [] /Count 0 >>\nendobj\n"
+    let xref_obj = "3 0 obj\n<< /Type /XRef /Size 4 /Root 1 0 R /Length 0 >>\nstream\n\nendstream\nendobj\n"
+    let doc = "${head}${xref_obj}startxref\n${head.len()}\n%%EOF\n"
+    assert validate(bytes_of(doc)) is .Ok(true)
+    // Corrupt second xref subsection entry is caught.
+    let bad = data.clone()
+    let xhit2 = find_bytes(bad, "xref\n", 0)
+    let xpos2 = match xhit2 { .Some(p) => p, .None => 0 }
+    bad[xpos2 + 30] = 120
+    assert validate(bad) is .Err(_)
+}
+
+test "qc pdf-08 symbol zapf width and atomic save" {
+    assert escape_text_font(.Symbol, "αβγΩ") == "abgW"
+    assert escape_text_font(.Symbol, "∀x") == "\"x"
+    assert escape_text_font(.ZapfDingbats, "α") == "?"
+    assert escape_text_font(.Helvetica, "α") == "?"
+    let doc = Document.new()
+    doc.set_title("atomic")
+    let p = Page.a4()
+    p.text(48.0, 700.0, .Symbol, 14.0, black(), "αβ")
+    doc.add_page(p)
+    assert as_str(doc.to_bytes()).contains("(ab) Tj")
+    provide { std.sys.MemFs } {
+        doc.save("qc-save-test.pdf")?
+        let parsed = parse_file("qc-save-test.pdf")?
+        let info = match parsed { .Ok(v) => v, .Err(_) => PdfInfo {} }
+        assert info.title == "atomic"
+    }
 }

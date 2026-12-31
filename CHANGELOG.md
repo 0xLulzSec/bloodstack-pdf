@@ -5,6 +5,19 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
 
 ## [Unreleased]
 
+- Hardening (QC pass): fail-closed numeric handling (NaN/Inf/huge
+  values can no longer panic `fmt` or reach a content stream);
+  linear-time text escaping and page assembly with size caps;
+  whole-structure JPEG validation (precision, pixel caps, APP14
+  CMYK, SOS/scan/EOI, no trailing polyglot data); linear,
+  forge-resistant page counting and overflow-checked parsing;
+  UTF-16LE/odd-byte metadata, PDFDocEncoding decode, UTF-16BE
+  Info writing; exact-token Info fields with indirect values;
+  strict `validate` (all xref subsections, generations, trailer
+  /Root catalog, trailing-garbage and active-content rejection,
+  xref-stream structure); Symbol/ZapfDingbats text encoding;
+  atomic `save`; 64 MiB input cap. CI actions pinned by SHA.
+
 ## [0.1.0] - 2026-12-31
 
 - Audit fix: UTF-16BE metadata surrogate pairs decode to astral

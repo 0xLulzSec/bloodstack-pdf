@@ -14,6 +14,54 @@ namespace bloodstack_pdf
 //
 // Coordinates are PDF points (1/72 inch) with the origin at the
 // bottom-left of the page, y growing upward, as in the PDF spec.
+//
+// Hardening (hardening/qc-pass): every public entry point is
+// fail-closed on untrusted input. Non-finite or out-of-range
+// numbers never reach a content stream (the drawing call is
+// dropped, or the value is clamped where clamping is the
+// documented semantics, e.g. colors); sizes are capped (below)
+// so a forged struct literal or a hostile file cannot force
+// unbounded allocation or quadratic copying; the parser bounds
+// every scan, rejects overflow instead of wrapping, and
+// `validate` is a strict gate (xref subsections, trailer /Root,
+// no trailing garbage, no active-content actions).
+
+// Resource caps. Exceeding one drops/rejects the offending item
+// instead of allocating or copying without bound.
+pub const MAX_PDF_BYTES: u64 = 67108864
+pub const MAX_PAGES: u64 = 10000
+pub const MAX_PAGE_CONTENT_BYTES: u64 = 4194304
+pub const MAX_IMAGES_PER_PAGE: u64 = 256
+pub const MAX_JPEG_BYTES: u64 = 33554432
+pub const MAX_JPEG_DIMENSION: u64 = 16384
+pub const MAX_JPEG_PIXELS: u64 = 64000000
+pub const MAX_METADATA_BYTES: u64 = 65536
+pub const MAX_TEXT_BYTES: u64 = 1048576
+// PDF user space is at most 14400pt (200in) per side.
+pub const MAX_PAGE_POINTS: f64 = 14400.0
+// Drawing coordinates/sizes beyond this are dropped, not emitted.
+pub const MAX_COORD: f64 = 1000000.0
+
+fn is_finite(v: f64) -> bool {
+    // NaN is the only value unequal to itself; infinities exceed
+    // every finite bound. No std is_finite needed.
+    v == v && v < 1.0e308 && v > -1.0e308
+}
+
+// Finite value clamped to [lo, hi]; NaN/Inf become `fallback`
+// (itself clamped), never propagate.
+fn sane(v: f64, fallback: f64, lo: f64, hi: f64) -> f64 {
+    let x = if is_finite(v) { v } else { fallback }
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+fn coord_ok(v: f64) -> bool {
+    is_finite(v) && v <= MAX_COORD && v >= -MAX_COORD
+}
+
+fn positive_ok(v: f64) -> bool {
+    is_finite(v) && v > 0.0 && v <= MAX_COORD
+}
 
 // ---------- color ----------
 //
@@ -41,7 +89,16 @@ pub fn blue() -> Color { rgb(0.15, 0.3, 0.85) }
 pub fn orange() -> Color { rgb(0.95, 0.5, 0.1) }
 
 fn clamp01(v: f64) -> f64 {
-    if v < 0.0 { 0.0 } else if v > 1.0 { 1.0 } else { v }
+    // NaN fails both comparisons and used to pass through as
+    // NaN; infinities clamp to the nearer end.
+    if v != v { 0.0 }
+    else if v < 0.0 { 0.0 }
+    else if v > 1.0 { 1.0 }
+    else { v }
+}
+
+fn sane_color(c: Color) -> Color {
+    Color { r: clamp01(c.r), g: clamp01(c.g), b: clamp01(c.b) }
 }
 
 // ---------- core fonts ----------
@@ -122,6 +179,7 @@ fn font_at(index: u64) -> Font {
 // per glyph); the proportional families use a per-character average,
 // good enough for centering and rough layout.
 pub fn text_width(f: Font, size: f64, s: str) -> f64 {
+    if !positive_ok(size) { return 0.0 }
     let idx = font_index(f)
     let factor = if idx >= 8 && idx <= 11 { 0.6 }
         else if idx >= 4 && idx <= 7 { 0.48 }
@@ -129,7 +187,7 @@ pub fn text_width(f: Font, size: f64, s: str) -> f64 {
     let chars: u64 = 0
     let i: u64 = 0
     loop {
-        if i >= s.len() { break }
+        if i >= s.len() || i >= MAX_TEXT_BYTES { break }
         if (s.byte(i) & 192) != 128 { chars = chars + 1 }
         i = i + 1
     }
@@ -152,14 +210,45 @@ pub struct Image {
     pub components: u64 = 3,
 }
 
-// Read pixel dimensions and component count from a JPEG start-of-frame
-// segment (SOF0/SOF1/SOF2). Returns (width, height, components).
+// Read pixel dimensions and component count from a JPEG, after
+// validating the whole structure fail-closed: segment lengths,
+// SOF precision (8-bit only; DCTDecode here writes
+// BitsPerComponent 8), component ids/sampling, dimension and
+// pixel caps (decompression bomb), APP14/Adobe transform
+// consistency for CMYK/YCCK, at least one SOS scan whose entropy
+// data is walked (FF00 stuffing, restart markers, fill bytes,
+// further scans for progressive files), and an EOI that ends the
+// data exactly -- trailing bytes after EOI are a polyglot and
+// are rejected, never embedded. Returns (width, height,
+// components).
 pub fn jpeg_info(data: Vec<u8>) -> Result<(u64, u64, u64), str> {
+    match jpeg_scan(data) {
+        .Ok((w, h, comp, _adobe)) => .Ok((w, h, comp)),
+        .Err(m) => .Err(m.clone()),
+    }
+}
+
+// As jpeg_info, plus the Adobe APP14 transform byte (-1 when no
+// APP14 segment is present) so the writer can pick the CMYK
+// Decode array only for Adobe-inverted data.
+fn jpeg_scan(data: Vec<u8>) -> Result<(u64, u64, u64, i64), str> {
+    if data.len() > MAX_JPEG_BYTES {
+        return .Err("JPEG exceeds size cap")
+    }
     if data.len() < 4 || data[0] != 255 || data[1] != 216 {
         return .Err("not a JPEG: bad start-of-image marker")
     }
     let i: u64 = 2
+    let width: u64 = 0
+    let height: u64 = 0
+    let components: u64 = 0
+    let adobe: i64 = -1
+    let seen_sof = false
+    let seen_sos = false
+    let segments: u64 = 0
     loop {
+        segments = segments + 1
+        if segments > 4096 { return .Err("too many JPEG segments") }
         if i + 2 > data.len() { return .Err("truncated JPEG") }
         if data[i] != 255 { return .Err("corrupt JPEG segment") }
         // Fill bytes: any number of 0xFF may precede a marker code
@@ -174,15 +263,19 @@ pub fn jpeg_info(data: Vec<u8>) -> Result<(u64, u64, u64), str> {
         let marker = data[marker_at]
         i = marker_at - 1
         if marker == 0 { return .Err("corrupt JPEG segment") }
-        if marker == 216 || marker == 1 || (marker >= 208 && marker <= 215) {
-            i = i + 2
-            continue
+        if marker == 216 { return .Err("duplicate JPEG start-of-image") }
+        if marker == 1 || (marker >= 208 && marker <= 215) {
+            return .Err("JPEG standalone marker outside scan data")
         }
-        // EOI or SOS before any SOF: entropy data follows SOS, and
-        // scanning it for a frame segment would find marker-shaped
-        // bytes inside compressed data.
-        if marker == 217 || marker == 218 {
-            return .Err("JPEG has no frame segment")
+        if marker == 217 {
+            // EOI: only valid after a scan, and must end the data.
+            if !seen_sof || !seen_sos {
+                return .Err("JPEG ends before any scan")
+            }
+            if i + 2 != data.len() {
+                return .Err("trailing data after JPEG end-of-image")
+            }
+            return .Ok((width, height, components, adobe))
         }
         if i + 4 > data.len() { return .Err("truncated JPEG") }
         let seg_len = data[i + 2].to_u64() * 256 + data[i + 3].to_u64()
@@ -190,11 +283,22 @@ pub fn jpeg_info(data: Vec<u8>) -> Result<(u64, u64, u64), str> {
             return .Err("truncated JPEG segment")
         }
         if marker == 192 || marker == 193 || marker == 194 {
+            if seen_sof { return .Err("duplicate JPEG frame segment") }
             if seg_len < 8 { return .Err("short JPEG frame segment") }
+            let precision = data[i + 4].to_u64()
+            if precision != 8 {
+                return .Err("unsupported JPEG sample precision")
+            }
             let h = data[i + 5].to_u64() * 256 + data[i + 6].to_u64()
             let w = data[i + 7].to_u64() * 256 + data[i + 8].to_u64()
             let comp = data[i + 9].to_u64()
             if w == 0 || h == 0 { return .Err("JPEG frame has zero size") }
+            if w > MAX_JPEG_DIMENSION || h > MAX_JPEG_DIMENSION {
+                return .Err("JPEG dimensions exceed cap")
+            }
+            if w > MAX_JPEG_PIXELS / h {
+                return .Err("JPEG pixel count exceeds cap")
+            }
             if comp != 1 && comp != 3 && comp != 4 {
                 return .Err("unsupported JPEG component count")
             }
@@ -204,7 +308,37 @@ pub fn jpeg_info(data: Vec<u8>) -> Result<(u64, u64, u64), str> {
             if seg_len != 8 + 3 * comp {
                 return .Err("JPEG frame segment length disagrees with component count")
             }
-            return .Ok((w, h, comp))
+            // Component ids unique; sampling factors 1..4 each;
+            // quantization table selector 0..3.
+            let ci: u64 = 0
+            loop {
+                if ci >= comp { break }
+                let base = i + 10 + ci * 3
+                let sampling = data[base + 1].to_u64()
+                let sh = sampling / 16
+                let sv = sampling % 16
+                if sh < 1 || sh > 4 || sv < 1 || sv > 4 {
+                    return .Err("invalid JPEG sampling factor")
+                }
+                if data[base + 2].to_u64() > 3 {
+                    return .Err("invalid JPEG quantization table")
+                }
+                let cj: u64 = 0
+                loop {
+                    if cj >= ci { break }
+                    if data[i + 10 + cj * 3] == data[base] {
+                        return .Err("duplicate JPEG component id")
+                    }
+                    cj = cj + 1
+                }
+                ci = ci + 1
+            }
+            width = w
+            height = h
+            components = comp
+            seen_sof = true
+            i = i + 2 + seg_len
+            continue
         }
         // Other SOF types (lossless, arithmetic, hierarchical) are
         // not DCTDecode-embeddable here; name that instead of
@@ -212,6 +346,94 @@ pub fn jpeg_info(data: Vec<u8>) -> Result<(u64, u64, u64), str> {
         if marker >= 195 && marker <= 207 && marker != 196 &&
             marker != 200 && marker != 204 {
             return .Err("unsupported JPEG frame type")
+        }
+        if marker == 238 && seg_len >= 14 &&
+            data[i + 4] == 65 && data[i + 5] == 100 &&
+            data[i + 6] == 111 && data[i + 7] == 98 &&
+            data[i + 8] == 101 {
+            // Adobe APP14: "Adobe" + version/flags + transform.
+            // A second, conflicting APP14 is ambiguous: reject.
+            let t = data[i + 15].to_i64()
+            if adobe != -1 && adobe != t {
+                return .Err("conflicting Adobe APP14 segments")
+            }
+            adobe = t
+        }
+        if marker == 218 {
+            // SOS: a frame must precede it, the header must match
+            // its component count, then entropy data is walked
+            // byte by byte so marker-shaped payload cannot hide.
+            if !seen_sof { return .Err("JPEG scan before frame segment") }
+            if seg_len < 6 { return .Err("short JPEG scan segment") }
+            let ns = data[i + 4].to_u64()
+            if ns < 1 || ns > 4 || ns > components {
+                return .Err("invalid JPEG scan component count")
+            }
+            if seg_len != 6 + 2 * ns {
+                return .Err("JPEG scan segment length disagrees with component count")
+            }
+            let si: u64 = 0
+            loop {
+                if si >= ns { break }
+                let tables = data[i + 6 + si * 2].to_u64()
+                if tables / 16 > 3 || tables % 16 > 3 {
+                    return .Err("invalid JPEG entropy table selector")
+                }
+                si = si + 1
+            }
+            let ss = data[i + 5 + 2 * ns].to_u64()
+            let se = data[i + 6 + 2 * ns].to_u64()
+            if ss > 63 || se > 63 || ss > se {
+                return .Err("invalid JPEG spectral selection")
+            }
+            // APP14 transform must agree with the component count:
+            // 1 comp -> 0, 3 comp -> 0/1, 4 comp -> 0 (CMYK) or
+            // 2 (YCCK), and 4-component data without APP14 is
+            // ambiguous (inverted or not) so it is rejected.
+            if components == 4 && adobe != 0 && adobe != 2 {
+                return .Err("CMYK JPEG without Adobe APP14 transform")
+            }
+            if components == 3 && adobe != -1 && adobe != 0 && adobe != 1 {
+                return .Err("Adobe APP14 transform disagrees with component count")
+            }
+            if components == 1 && adobe != -1 && adobe != 0 {
+                return .Err("Adobe APP14 transform disagrees with component count")
+            }
+            seen_sos = true
+            let j = i + 2 + seg_len
+            let scan_bytes: u64 = 0
+            loop {
+                if j >= data.len() { return .Err("truncated JPEG scan") }
+                if data[j] != 255 {
+                    j = j + 1
+                    scan_bytes = scan_bytes + 1
+                    continue
+                }
+                if j + 1 >= data.len() { return .Err("truncated JPEG scan") }
+                let next = data[j + 1]
+                if next == 0 {
+                    // Stuffed 0xFF data byte.
+                    j = j + 2
+                    scan_bytes = scan_bytes + 1
+                    continue
+                }
+                if next == 255 {
+                    // Fill byte before a marker.
+                    j = j + 1
+                    continue
+                }
+                if next >= 208 && next <= 215 {
+                    // Restart marker inside the scan.
+                    j = j + 2
+                    continue
+                }
+                break
+            }
+            if scan_bytes == 0 { return .Err("empty JPEG scan") }
+            // Resume segment parsing at the marker that ended the
+            // scan (EOI, another SOS for progressive files, ...).
+            i = j
+            continue
         }
         i = i + 2 + seg_len
     }
@@ -222,13 +444,26 @@ pub fn jpeg_info(data: Vec<u8>) -> Result<(u64, u64, u64), str> {
 pub struct Page {
     pub width: f64 = 595.28,
     pub height: f64 = 841.89,
+    // Legacy/manual content prefix, emitted before `ops`. Drawing
+    // calls append to `ops` (amortized O(1) each) instead of
+    // re-copying a growing content string per operation.
     pub content: str = "",
+    pub ops: Vec<str> = [],
+    pub content_len: u64 = 0,
     pub fonts_used: Vec<u64> = [],
     pub images: Vec<Image> = [],
 }
 
+fn sane_page_dim(v: f64, fallback: f64) -> f64 {
+    if is_finite(v) && v > 0.0 && v <= MAX_PAGE_POINTS { v }
+    else { fallback }
+}
+
 pub fn Page.new(width: f64, height: f64) -> Page {
-    Page { width: width, height: height }
+    Page {
+        width: sane_page_dim(width, a4_width()),
+        height: sane_page_dim(height, a4_height()),
+    }
 }
 
 pub fn Page.a4() -> Page { Page.new(a4_width(), a4_height()) }
@@ -237,7 +472,9 @@ pub fn Page.a5() -> Page { Page.new(419.53, 595.28) }
 pub fn Page.legal() -> Page { Page.new(612.0, 1008.0) }
 
 fn Page.op(mut p: Page, s: str) {
-    p.content = "${p.content}${s}\n"
+    if p.content_len + s.len() + 1 > MAX_PAGE_CONTENT_BYTES { return }
+    p.content_len = p.content_len + s.len() + 1
+    p.ops.push(s.clone())
 }
 
 fn Page.use_font(mut p: Page, f: Font) {
@@ -247,15 +484,19 @@ fn Page.use_font(mut p: Page, f: Font) {
     if !seen { p.fonts_used.push(idx) }
 }
 
-// Draw one line of text with its baseline at (x, y).
+// Draw one line of text with its baseline at (x, y). Calls with
+// non-finite/out-of-range geometry are dropped, never emitted.
 pub fn Page.text(mut p: Page, x: f64, y: f64, f: Font, size: f64, c: Color, s: str) {
+    if !coord_ok(x) || !coord_ok(y) || !positive_ok(size) { return }
+    let col = sane_color(c)
     p.use_font(f)
     let fi = font_index(f) + 1
-    p.op("BT /F${fi} ${fmt(size)} Tf ${fmt(c.r)} ${fmt(c.g)} ${fmt(c.b)} rg ${fmt(x)} ${fmt(y)} Td (${escape_text(s)}) Tj ET")
+    p.op("BT /F${fi} ${fmt(size)} Tf ${fmt(col.r)} ${fmt(col.g)} ${fmt(col.b)} rg ${fmt(x)} ${fmt(y)} Td (${escape_text_font(f, s)}) Tj ET")
 }
 
 // Draw text centered horizontally on cx, baseline at y.
 pub fn Page.text_centered(mut p: Page, cx: f64, y: f64, f: Font, size: f64, c: Color, s: str) {
+    if !coord_ok(cx) || !coord_ok(y) || !positive_ok(size) { return }
     let w = text_width(f, size, s)
     p.text(cx - w / 2.0, y, f, size, c, s)
 }
@@ -263,28 +504,49 @@ pub fn Page.text_centered(mut p: Page, cx: f64, y: f64, f: Font, size: f64, c: C
 // Draw newline-separated lines downward from (x, y), stepping by
 // `leading` points per line. Returns the y below the last line.
 pub fn Page.text_block(mut p: Page, x: f64, y: f64, f: Font, size: f64, leading: f64, c: Color, s: str) -> f64 {
+    if !coord_ok(x) || !coord_ok(y) || !positive_ok(size) ||
+        !is_finite(leading) || leading > MAX_COORD || leading < -MAX_COORD {
+        return sane(y, 0.0, -MAX_COORD, MAX_COORD)
+    }
     let cy = y
+    let lines: u64 = 0
     for line in s.split("\n") {
+        if lines >= 10000 { break }
         p.text(x, cy, f, size, c, line)
         cy = cy - leading
+        if !coord_ok(cy) { break }
+        lines = lines + 1
     }
-    cy
+    sane(cy, 0.0, -MAX_COORD, MAX_COORD)
 }
 
 pub fn Page.line(mut p: Page, x1: f64, y1: f64, x2: f64, y2: f64, width: f64, c: Color) {
-    p.op("${fmt(c.r)} ${fmt(c.g)} ${fmt(c.b)} RG ${fmt(width)} w ${fmt(x1)} ${fmt(y1)} m ${fmt(x2)} ${fmt(y2)} l S")
+    if !coord_ok(x1) || !coord_ok(y1) || !coord_ok(x2) ||
+        !coord_ok(y2) || !positive_ok(width) { return }
+    let col = sane_color(c)
+    p.op("${fmt(col.r)} ${fmt(col.g)} ${fmt(col.b)} RG ${fmt(width)} w ${fmt(x1)} ${fmt(y1)} m ${fmt(x2)} ${fmt(y2)} l S")
 }
 
 pub fn Page.rect_stroke(mut p: Page, x: f64, y: f64, w: f64, h: f64, width: f64, c: Color) {
-    p.op("${fmt(c.r)} ${fmt(c.g)} ${fmt(c.b)} RG ${fmt(width)} w ${fmt(x)} ${fmt(y)} ${fmt(w)} ${fmt(h)} re S")
+    if !coord_ok(x) || !coord_ok(y) || !positive_ok(w) ||
+        !positive_ok(h) || !positive_ok(width) { return }
+    let col = sane_color(c)
+    p.op("${fmt(col.r)} ${fmt(col.g)} ${fmt(col.b)} RG ${fmt(width)} w ${fmt(x)} ${fmt(y)} ${fmt(w)} ${fmt(h)} re S")
 }
 
 pub fn Page.rect_fill(mut p: Page, x: f64, y: f64, w: f64, h: f64, c: Color) {
-    p.op("${fmt(c.r)} ${fmt(c.g)} ${fmt(c.b)} rg ${fmt(x)} ${fmt(y)} ${fmt(w)} ${fmt(h)} re f")
+    if !coord_ok(x) || !coord_ok(y) || !positive_ok(w) ||
+        !positive_ok(h) { return }
+    let col = sane_color(c)
+    p.op("${fmt(col.r)} ${fmt(col.g)} ${fmt(col.b)} rg ${fmt(x)} ${fmt(y)} ${fmt(w)} ${fmt(h)} re f")
 }
 
 pub fn Page.rect_fill_stroke(mut p: Page, x: f64, y: f64, w: f64, h: f64, width: f64, fill: Color, stroke: Color) {
-    p.op("${fmt(fill.r)} ${fmt(fill.g)} ${fmt(fill.b)} rg ${fmt(stroke.r)} ${fmt(stroke.g)} ${fmt(stroke.b)} RG ${fmt(width)} w ${fmt(x)} ${fmt(y)} ${fmt(w)} ${fmt(h)} re B")
+    if !coord_ok(x) || !coord_ok(y) || !positive_ok(w) ||
+        !positive_ok(h) || !positive_ok(width) { return }
+    let fcol = sane_color(fill)
+    let scol = sane_color(stroke)
+    p.op("${fmt(fcol.r)} ${fmt(fcol.g)} ${fmt(fcol.b)} rg ${fmt(scol.r)} ${fmt(scol.g)} ${fmt(scol.b)} RG ${fmt(width)} w ${fmt(x)} ${fmt(y)} ${fmt(w)} ${fmt(h)} re B")
 }
 
 fn circle_path(cx: f64, cy: f64, r: f64) -> str {
@@ -293,16 +555,28 @@ fn circle_path(cx: f64, cy: f64, r: f64) -> str {
 }
 
 pub fn Page.circle_stroke(mut p: Page, cx: f64, cy: f64, r: f64, width: f64, c: Color) {
-    p.op("${fmt(c.r)} ${fmt(c.g)} ${fmt(c.b)} RG ${fmt(width)} w ${circle_path(cx, cy, r)} S")
+    if !coord_ok(cx) || !coord_ok(cy) || !positive_ok(r) ||
+        !positive_ok(width) { return }
+    let col = sane_color(c)
+    p.op("${fmt(col.r)} ${fmt(col.g)} ${fmt(col.b)} RG ${fmt(width)} w ${circle_path(cx, cy, r)} S")
 }
 
 pub fn Page.circle_fill(mut p: Page, cx: f64, cy: f64, r: f64, c: Color) {
-    p.op("${fmt(c.r)} ${fmt(c.g)} ${fmt(c.b)} rg ${circle_path(cx, cy, r)} f")
+    if !coord_ok(cx) || !coord_ok(cy) || !positive_ok(r) { return }
+    let col = sane_color(c)
+    p.op("${fmt(col.r)} ${fmt(col.g)} ${fmt(col.b)} rg ${circle_path(cx, cy, r)} f")
 }
 
 // Embed a JPEG and draw it into the rectangle (x, y, w, h); the
 // image is scaled to fit that rectangle exactly.
 pub fn Page.image(mut p: Page, jpeg: Vec<u8>, x: f64, y: f64, w: f64, h: f64) -> Result<(), str> {
+    if !coord_ok(x) || !coord_ok(y) || !positive_ok(w) ||
+        !positive_ok(h) {
+        return .Err("invalid image placement")
+    }
+    if p.images.len() >= MAX_IMAGES_PER_PAGE {
+        return .Err("too many images on page")
+    }
     let info = jpeg_info(jpeg)
     match info {
         .Err(m) => .Err(m.clone()),
@@ -329,13 +603,28 @@ pub struct Document {
 
 pub fn Document.new() -> Document { Document {} }
 
-pub fn Document.set_title(mut d: Document, v: str) { d.title = v.clone() }
-pub fn Document.set_author(mut d: Document, v: str) { d.author = v.clone() }
-pub fn Document.set_subject(mut d: Document, v: str) { d.subject = v.clone() }
-pub fn Document.set_keywords(mut d: Document, v: str) { d.keywords = v.clone() }
-pub fn Document.set_creator(mut d: Document, v: str) { d.creator = v.clone() }
+// Truncate to at most `cap` bytes without splitting a UTF-8
+// sequence (back off over continuation bytes).
+fn cap_str(s: str, cap: u64) -> str {
+    if s.len() <= cap { return s.clone() }
+    let end = cap
+    loop {
+        if end == 0 { break }
+        if (s.byte(end) & 192) != 128 { break }
+        end = end - 1
+    }
+    s[0..end].clone()
+}
+
+pub fn Document.set_title(mut d: Document, v: str) { d.title = cap_str(v, MAX_METADATA_BYTES) }
+pub fn Document.set_author(mut d: Document, v: str) { d.author = cap_str(v, MAX_METADATA_BYTES) }
+pub fn Document.set_subject(mut d: Document, v: str) { d.subject = cap_str(v, MAX_METADATA_BYTES) }
+pub fn Document.set_keywords(mut d: Document, v: str) { d.keywords = cap_str(v, MAX_METADATA_BYTES) }
+pub fn Document.set_creator(mut d: Document, v: str) { d.creator = cap_str(v, MAX_METADATA_BYTES) }
+pub fn Document.set_producer(mut d: Document, v: str) { d.producer = cap_str(v, MAX_METADATA_BYTES) }
 
 pub fn Document.add_page(mut d: Document, p: Page) {
+    if d.pages.len() >= MAX_PAGES { return }
     d.pages.push(p.clone())
 }
 
@@ -351,13 +640,64 @@ fn push_str(mut out: Vec<u8>, s: str) {
     push_bytes(mut out, bytes_of(s))
 }
 
+fn buf_to_str(buf: std.bytes.Bytes) -> str {
+    // Callers only build valid UTF-8; an invalid buffer becomes
+    // U+FFFD, never a silently empty string.
+    try { buf.to_str()? } catch { _ => "\u{fffd}" }
+}
+
+// Info-dict text string: always UTF-16BE with BOM as a hex
+// string. PDF text strings are PDFDocEncoding or UTF-16BE --
+// writing WinAnsi bytes here (the old escape_text path) made
+// readers reinterpret e.g. the euro sign. Hex+UTF-16BE round-
+// trips every code point, including astral ones.
+fn info_text(s: str) -> str {
+    let capped = cap_str(s, MAX_METADATA_BYTES)
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("<FEFF")
+    let i: u64 = 0
+    loop {
+        if i >= capped.len() { break }
+        let (cp, adv) = next_codepoint(capped, i)
+        i = i + adv
+        if cp >= 65536 {
+            let v = cp - 65536
+            push_hex16(mut buf, 55296 + v / 1024)
+            push_hex16(mut buf, 56320 + v % 1024)
+        } else {
+            push_hex16(mut buf, cp)
+        }
+    }
+    buf.push_str(">")
+    buf_to_str(buf)
+}
+
+fn push_hex16(mut buf: std.bytes.Bytes, v: u64) {
+    let digits = "0123456789ABCDEF"
+    let shift: u64 = 12
+    loop {
+        buf.push_byte(digits.byte((v >> shift) & 15))
+        if shift == 0 { break }
+        shift = shift - 4
+    }
+}
+
 // Serialize to a complete PDF 1.4 file. A document with no pages
-// still yields a valid file with one blank A4 page.
+// still yields a valid file with one blank A4 page. Forged
+// struct-literal state is re-sanitized here: page dimensions,
+// font indices, image bytes (re-validated as JPEG; invalid ones
+// are dropped), and global content/image budgets that keep the
+// file far below the 10-digit xref offset limit.
 pub fn Document.to_bytes(d: Document) -> Vec<u8> {
-    let pages = d.pages.clone()
+    let pages = Vec.new<Page>()
+    for pg in d.pages {
+        if pages.len() >= MAX_PAGES { break }
+        pages.push(pg.clone())
+    }
     if pages.is_empty() { pages.push(Page.a4()) }
 
-    // Fonts actually used, in core-font order.
+    // Fonts actually used, in core-font order; forged indices
+    // outside the 14 core fonts are ignored.
     let used = Vec.new<u64>()
     let fi: u64 = 0
     loop {
@@ -368,6 +708,40 @@ pub fn Document.to_bytes(d: Document) -> Vec<u8> {
         }
         if seen { used.push(fi) }
         fi = fi + 1
+    }
+
+    // Validate images up front so object numbering only covers
+    // images that will really be embedded. Kept entries retain
+    // their original 1-based /ImN name.
+    let kept_images = Vec.new<Vec<Image>>()
+    let kept_names = Vec.new<Vec<u64>>()
+    let image_budget: u64 = 268435456
+    for pg in pages {
+        let kept = Vec.new<Image>()
+        let names = Vec.new<u64>()
+        let ii: u64 = 0
+        loop {
+            if ii >= pg.images.len() || ii >= MAX_IMAGES_PER_PAGE { break }
+            let img = pg.images[ii].clone()
+            match jpeg_scan(img.data) {
+                .Ok((pw, ph, comp, _adobe)) => {
+                    if img.data.len() <= image_budget {
+                        image_budget = image_budget - img.data.len()
+                        kept.push(Image {
+                            data: img.data.clone(),
+                            width_px: pw,
+                            height_px: ph,
+                            components: comp,
+                        })
+                        names.push(ii + 1)
+                    }
+                },
+                .Err(_) => {},
+            }
+            ii = ii + 1
+        }
+        kept_images.push(kept.clone())
+        kept_names.push(names.clone())
     }
 
     // Object layout: 1 catalog, 2 page tree, 3 info, then font
@@ -381,41 +755,45 @@ pub fn Document.to_bytes(d: Document) -> Vec<u8> {
     let page_obj = Vec.new<u64>()
     let content_obj = Vec.new<u64>()
     let image_obj = Vec.new<Vec<u64>>()
-    for pg in pages {
+    let pgi: u64 = 0
+    loop {
+        if pgi >= pages.len() { break }
         page_obj.push(next)
         next = next + 1
         content_obj.push(next)
         next = next + 1
         let imgs = Vec.new<u64>()
-        for _img in pg.images {
+        for _img in kept_images[pgi] {
             imgs.push(next)
             next = next + 1
         }
         image_obj.push(imgs.clone())
+        pgi = pgi + 1
     }
     let total = next - 1
 
     let objects = Map.new<u64, Vec<u8>>()
     objects.insert(1, bytes_of("<< /Type /Catalog /Pages 2 0 R >>"))
 
-    let kids = "".clone()
+    let kids = std.bytes.Bytes.new()
     let pi: u64 = 0
     loop {
         if pi >= pages.len() { break }
-        kids = "${kids}${page_obj[pi]} 0 R "
+        kids.push_str("${page_obj[pi]} 0 R ")
         pi = pi + 1
     }
-    objects.insert(2, bytes_of("<< /Type /Pages /Kids [${kids}] /Count ${pages.len()} >>"))
+    objects.insert(2, bytes_of("<< /Type /Pages /Kids [${buf_to_str(kids)}] /Count ${pages.len()} >>"))
 
-    let info = "<<".clone()
-    if !d.title.is_empty() { info = "${info} /Title (${escape_text(d.title)})" }
-    if !d.author.is_empty() { info = "${info} /Author (${escape_text(d.author)})" }
-    if !d.subject.is_empty() { info = "${info} /Subject (${escape_text(d.subject)})" }
-    if !d.keywords.is_empty() { info = "${info} /Keywords (${escape_text(d.keywords)})" }
-    if !d.creator.is_empty() { info = "${info} /Creator (${escape_text(d.creator)})" }
-    if !d.producer.is_empty() { info = "${info} /Producer (${escape_text(d.producer)})" }
-    info = "${info} >>"
-    objects.insert(3, bytes_of(info))
+    let info = std.bytes.Bytes.new()
+    info.push_str("<<")
+    if !d.title.is_empty() { info.push_str(" /Title ${info_text(d.title)}") }
+    if !d.author.is_empty() { info.push_str(" /Author ${info_text(d.author)}") }
+    if !d.subject.is_empty() { info.push_str(" /Subject ${info_text(d.subject)}") }
+    if !d.keywords.is_empty() { info.push_str(" /Keywords ${info_text(d.keywords)}") }
+    if !d.creator.is_empty() { info.push_str(" /Creator ${info_text(d.creator)}") }
+    if !d.producer.is_empty() { info.push_str(" /Producer ${info_text(d.producer)}") }
+    info.push_str(" >>")
+    objects.insert(3, bytes_of(buf_to_str(info)))
 
     for u in used {
         let obj = font_obj.get(u) ?? 0
@@ -423,42 +801,67 @@ pub fn Document.to_bytes(d: Document) -> Vec<u8> {
         objects.insert(obj, bytes_of("<< /Type /Font /Subtype /Type1 /BaseFont /${font_name(font_at(u))}${enc} >>"))
     }
 
+    let content_budget: u64 = 268435456
     let pi2: u64 = 0
     loop {
         if pi2 >= pages.len() { break }
         let pg = pages[pi2].clone()
-        let res = "<< /Font <<".clone()
+        let res = std.bytes.Bytes.new()
+        res.push_str("<< /Font <<")
         for u in pg.fonts_used {
-            let fo = font_obj.get(u) ?? 0
-            res = "${res} /F${u + 1} ${fo} 0 R"
+            if u < 14 {
+                let fo = font_obj.get(u) ?? 0
+                if fo != 0 { res.push_str(" /F${u + 1} ${fo} 0 R") }
+            }
         }
-        res = "${res} >>"
-        if !pg.images.is_empty() {
-            res = "${res} /XObject <<"
+        res.push_str(" >>")
+        if !kept_images[pi2].is_empty() {
+            res.push_str(" /XObject <<")
             let ii: u64 = 0
             loop {
-                if ii >= pg.images.len() { break }
-                res = "${res} /Im${ii + 1} ${image_obj[pi2][ii]} 0 R"
+                if ii >= kept_images[pi2].len() { break }
+                res.push_str(" /Im${kept_names[pi2][ii]} ${image_obj[pi2][ii]} 0 R")
                 ii = ii + 1
             }
-            res = "${res} >>"
+            res.push_str(" >>")
         }
-        res = "${res} >>"
-        objects.insert(page_obj[pi2], bytes_of("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${fmt(pg.width)} ${fmt(pg.height)}] /Resources ${res} /Contents ${content_obj[pi2]} 0 R >>"))
+        res.push_str(" >>")
+        let pw = sane_page_dim(pg.width, a4_width())
+        let ph = sane_page_dim(pg.height, a4_height())
+        objects.insert(page_obj[pi2], bytes_of("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${fmt(pw)} ${fmt(ph)}] /Resources ${buf_to_str(res)} /Contents ${content_obj[pi2]} 0 R >>"))
 
+        // Assemble content linearly: legacy prefix then ops,
+        // each bounded by the per-page and global budgets.
+        let stream = std.bytes.Bytes.new()
+        let page_cap = if content_budget < MAX_PAGE_CONTENT_BYTES {
+            content_budget
+        } else { MAX_PAGE_CONTENT_BYTES }
+        if pg.content.len() <= page_cap {
+            stream.push_str(pg.content)
+        } else {
+            stream.push_str(cap_str(pg.content, page_cap))
+        }
+        for op in pg.ops {
+            if stream.len() + op.len() + 1 > page_cap { break }
+            stream.push_str(op)
+            stream.push_str("\n")
+        }
+        content_budget = content_budget - stream.len()
         let content = Vec.new<u8>()
-        push_str(mut content, "<< /Length ${pg.content.len()} >>\nstream\n")
-        push_str(mut content, pg.content)
+        push_str(mut content, "<< /Length ${stream.len()} >>\nstream\n")
+        push_str(mut content, buf_to_str(stream))
         push_str(mut content, "endstream")
         objects.insert(content_obj[pi2], content.clone())
 
         let ii2: u64 = 0
         loop {
-            if ii2 >= pg.images.len() { break }
-            let img = pg.images[ii2].clone()
+            if ii2 >= kept_images[pi2].len() { break }
+            let img = kept_images[pi2][ii2].clone()
             let cs = if img.components == 1 { "/DeviceGray" }
                 else if img.components == 4 { "/DeviceCMYK" }
                 else { "/DeviceRGB" }
+            // Adobe CMYK/YCCK JPEG data is inverted; jpeg_scan
+            // has already required APP14 for 4-component data.
             let decode = if img.components == 4 { " /Decode [1 0 1 0 1 0 1 0]" } else { "" }
             let body = Vec.new<u8>()
             push_str(mut body, "<< /Type /XObject /Subtype /Image /Width ${img.width_px} /Height ${img.height_px} /ColorSpace ${cs} /BitsPerComponent 8 /Filter /DCTDecode${decode} /Length ${img.data.len()} >>\nstream\n")
@@ -504,24 +907,41 @@ pub fn Document.to_bytes(d: Document) -> Vec<u8> {
     out
 }
 
+// Atomic save: the destination is replaced only by the complete
+// file (write_atomic), never truncated in place.
 pub fn Document.save(d: Document, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    std.sys.Fs.write(path, d.to_bytes())?
+    std.sys.Fs.write_atomic(path, d.to_bytes())?
 }
 
 fn pad10(v: u64) -> str {
-    let s = "${v}"
+    // Budgets in to_bytes keep offsets far below 10^10; saturate
+    // rather than emit a >20-byte xref entry if that ever breaks.
+    let capped = if v > 9999999999 { 9999999999 } else { v }
+    let s = "${capped}"
+    let buf = std.bytes.Bytes.new()
+    let i = s.len()
     loop {
-        if s.len() >= 10 { break }
-        s = "0${s}"
+        if i >= 10 { break }
+        buf.push_byte(48)
+        i = i + 1
     }
-    s
+    buf.push_str(s)
+    buf_to_str(buf)
 }
 
 // ---------- number and text formatting ----------
 
 // PDF number: at most 3 decimals, no trailing zeros, no "-0".
+// Non-finite input formats as "0" and magnitude is clamped to
+// 1e9 before scaling, so the i64 conversion and the negation
+// below can never overflow (fmt(1e18)/fmt(NaN) used to panic or
+// emit garbage operators).
 pub fn fmt(v: f64) -> str {
-    let scaled = (v * 1000.0 + if v >= 0.0 { 0.5 } else { -0.5 }).to_i64()
+    let x = if v != v { 0.0 }
+        else if v > 1000000000.0 { 1000000000.0 }
+        else if v < -1000000000.0 { -1000000000.0 }
+        else { v }
+    let scaled = (x * 1000.0 + if x >= 0.0 { 0.5 } else { -0.5 }).to_i64()
     if scaled == 0 { return "0" }
     let neg = scaled < 0
     let a = if neg { 0 - scaled } else { scaled }
@@ -530,60 +950,180 @@ pub fn fmt(v: f64) -> str {
     let sign = if neg { "-" } else { "" }
     if frac == 0 { return "${sign}${whole}" }
     let fs = "${frac}"
+    let buf = std.bytes.Bytes.new()
+    let i = fs.len()
     loop {
-        if fs.len() >= 3 { break }
-        fs = "0${fs}"
+        if i >= 3 { break }
+        buf.push_byte(48)
+        i = i + 1
     }
+    buf.push_str(fs)
+    let padded = buf_to_str(buf)
+    let end = padded.len()
     loop {
-        if !fs.ends_with("0") { break }
-        fs = fs[0..fs.len() - 1].clone()
+        if end == 0 { break }
+        if padded.byte(end - 1) != 48 { break }
+        end = end - 1
     }
-    "${sign}${whole}.${fs}"
+    "${sign}${whole}.${padded[0..end]}"
+}
+
+// Decode one UTF-8 code point at byte offset `i`, validating
+// continuation bytes, overlong forms, surrogates, and the
+// U+10FFFF ceiling. Invalid input yields U+FFFD advancing one
+// byte, so callers never slice mid-sequence or emit CESU-8.
+fn next_codepoint(s: str, i: u64) -> (u64, u64) {
+    let b0 = s.byte(i).to_u64()
+    if b0 < 128 { return (b0, 1) }
+    if b0 >= 194 && b0 <= 223 && i + 1 < s.len() {
+        let b1 = s.byte(i + 1).to_u64()
+        if (b1 & 192) == 128 {
+            return (((b0 & 31) << 6) | (b1 & 63), 2)
+        }
+        return (65533, 1)
+    }
+    if b0 >= 224 && b0 <= 239 && i + 2 < s.len() {
+        let b1 = s.byte(i + 1).to_u64()
+        let b2 = s.byte(i + 2).to_u64()
+        if (b1 & 192) == 128 && (b2 & 192) == 128 {
+            let cp = ((b0 & 15) << 12) | ((b1 & 63) << 6) | (b2 & 63)
+            if cp >= 2048 && (cp < 55296 || cp > 57343) {
+                return (cp, 3)
+            }
+        }
+        return (65533, 1)
+    }
+    if b0 >= 240 && b0 <= 244 && i + 3 < s.len() {
+        let b1 = s.byte(i + 1).to_u64()
+        let b2 = s.byte(i + 2).to_u64()
+        let b3 = s.byte(i + 3).to_u64()
+        if (b1 & 192) == 128 && (b2 & 192) == 128 && (b3 & 192) == 128 {
+            let cp = ((b0 & 7) << 18) | ((b1 & 63) << 12)
+                | ((b2 & 63) << 6) | (b3 & 63)
+            if cp >= 65536 && cp <= 1114111 {
+                return (cp, 4)
+            }
+        }
+        return (65533, 1)
+    }
+    (65533, 1)
+}
+
+fn push_escaped_byte(mut buf: std.bytes.Bytes, byte: u64) {
+    if byte == 40 || byte == 41 || byte == 92 {
+        buf.push_byte(92)
+        buf.push_byte(byte.to_u8())
+    } else if byte == 10 {
+        buf.push_str("\\n")
+    } else if byte == 13 {
+        buf.push_str("\\r")
+    } else if byte < 32 || byte >= 127 {
+        buf.push_byte(92)
+        buf.push_str(octal3(byte))
+    } else {
+        buf.push_byte(byte.to_u8())
+    }
 }
 
 // Escape a string for a PDF literal string in WinAnsi encoding.
 // Latin-1 code points map to their byte; common typographic
-// punctuation maps to its WinAnsi slot; anything else becomes "?".
+// punctuation maps to its WinAnsi slot; anything else becomes
+// "?". Built with a byte buffer: linear, not per-character
+// string concatenation. Input past MAX_TEXT_BYTES is truncated
+// at a code-point boundary.
 pub fn escape_text(s: str) -> str {
-    let out = ""
+    escape_mapped(s, 0)
+}
+
+// Escape for a specific core font. Symbol has its own encoding
+// (Greek letters live at ASCII letter codes), ZapfDingbats is
+// pictographic ASCII; feeding either WinAnsi bytes renders the
+// wrong glyphs, so they get their own mapping.
+pub fn escape_text_font(f: Font, s: str) -> str {
+    let idx = font_index(f)
+    if idx == 12 { escape_mapped(s, 1) }
+    else if idx == 13 { escape_mapped(s, 2) }
+    else { escape_mapped(s, 0) }
+}
+
+fn escape_mapped(s: str, mode: u64) -> str {
+    let buf = std.bytes.Bytes.new()
     let i: u64 = 0
     loop {
-        if i >= s.len() { break }
-        let b0 = s.byte(i).to_u64()
-        let cp: u64 = 0
-        let adv: u64 = 1
-        if b0 < 128 {
-            cp = b0
-        } else if b0 >= 240 && i + 3 < s.len() {
-            cp = ((b0 & 7) << 18) | ((s.byte(i + 1).to_u64() & 63) << 12)
-                | ((s.byte(i + 2).to_u64() & 63) << 6) | (s.byte(i + 3).to_u64() & 63)
-            adv = 4
-        } else if b0 >= 224 && i + 2 < s.len() {
-            cp = ((b0 & 15) << 12) | ((s.byte(i + 1).to_u64() & 63) << 6)
-                | (s.byte(i + 2).to_u64() & 63)
-            adv = 3
-        } else if b0 >= 192 && i + 1 < s.len() {
-            cp = ((b0 & 31) << 6) | (s.byte(i + 1).to_u64() & 63)
-            adv = 2
-        } else {
-            cp = 63
-        }
+        if i >= s.len() || i >= MAX_TEXT_BYTES { break }
+        let (cp, adv) = next_codepoint(s, i)
         i = i + adv
-        let byte = winansi_byte(cp)
-        if byte == 40 || byte == 41 || byte == 92 {
-            out = "${out}\\"
-            out = "${out}${char_str(byte)}"
-        } else if byte == 10 {
-            out = "${out}\\n"
-        } else if byte == 13 {
-            out = "${out}\\r"
-        } else if byte < 32 || byte >= 127 {
-            out = "${out}\\${octal3(byte)}"
-        } else {
-            out = "${out}${char_str(byte)}"
-        }
+        let byte = if mode == 1 { symbol_byte(cp) }
+            else if mode == 2 { zapf_byte(cp) }
+            else { winansi_byte(cp) }
+        push_escaped_byte(mut buf, byte)
     }
-    out
+    buf_to_str(buf)
+}
+
+// Unicode -> Symbol encoding byte. Greek lower/upper map to the
+// letter codes Adobe assigns them; common math symbols map to
+// their Symbol slots; ASCII printable passes through (in Symbol
+// those codes ARE the Greek glyphs, per the font encoding);
+// anything else becomes "?".
+fn symbol_byte(cp: u64) -> u64 {
+    if cp >= 32 && cp < 127 { return cp }
+    // alpha..omega (skipping final sigma 962, handled below)
+    if cp >= 945 && cp <= 969 && cp != 962 {
+        // a b c d e f g h i j k l m n x o p r s t u f c y w
+        let table = "abgdezhqiklmnxoprstufcyw"
+        let idx = if cp <= 961 { cp - 945 } else { cp - 946 }
+        if idx < table.len() { return table.byte(idx).to_u64() }
+        return 63
+    }
+    if cp == 962 { return 86 }
+    if cp >= 913 && cp <= 937 && cp != 930 {
+        let table = "ABGDEZHQIKLMNXOPRSTUFCYW"
+        let idx = if cp <= 929 { cp - 913 } else { cp - 914 }
+        if idx < table.len() { return table.byte(idx).to_u64() }
+        return 63
+    }
+    if cp == 8704 { return 34 }
+    if cp == 8707 { return 36 }
+    if cp == 8712 { return 206 }
+    if cp == 8713 { return 207 }
+    if cp == 8719 { return 213 }
+    if cp == 8721 { return 229 }
+    if cp == 8734 { return 165 }
+    if cp == 8743 { return 217 }
+    if cp == 8744 { return 218 }
+    if cp == 8745 { return 199 }
+    if cp == 8746 { return 200 }
+    if cp == 8747 { return 242 }
+    if cp == 8756 { return 92 }
+    if cp == 8764 { return 126 }
+    if cp == 8773 { return 64 }
+    if cp == 8776 { return 187 }
+    if cp == 8800 { return 185 }
+    if cp == 8801 { return 186 }
+    if cp == 8804 { return 163 }
+    if cp == 8805 { return 179 }
+    if cp == 8834 { return 204 }
+    if cp == 8835 { return 201 }
+    if cp == 8838 { return 205 }
+    if cp == 8839 { return 202 }
+    if cp == 8853 { return 197 }
+    if cp == 8855 { return 196 }
+    if cp == 8869 { return 94 }
+    if cp == 8901 { return 215 }
+    if cp == 8592 { return 172 }
+    if cp == 8593 { return 173 }
+    if cp == 8594 { return 174 }
+    if cp == 8595 { return 175 }
+    if cp == 9824 { return 170 }
+    if cp == 9827 { return 167 }
+    if cp == 9829 { return 169 }
+    if cp == 9830 { return 168 }
+    63
+}
+
+fn zapf_byte(cp: u64) -> u64 {
+    if cp >= 32 && cp < 127 { cp } else { 63 }
 }
 
 // Unicode code point -> WinAnsiEncoding byte (PDF 32000 Annex D).
@@ -622,45 +1162,56 @@ fn winansi_byte(cp: u64) -> u64 {
     else { 63 }
 }
 
-// WinAnsiEncoding byte -> Unicode code point, the exact inverse
-// of winansi_byte. Undefined slots (129, 141, 143, 144, 157)
-// become U+FFFD rather than C1 control characters.
-fn winansi_codepoint(b: u64) -> u64 {
-    if b < 128 || b >= 160 { b }
-    else if b == 128 { 8364 }
-    else if b == 130 { 8218 }
-    else if b == 131 { 402 }
-    else if b == 132 { 8222 }
-    else if b == 133 { 8230 }
-    else if b == 134 { 8224 }
-    else if b == 135 { 8225 }
-    else if b == 136 { 710 }
-    else if b == 137 { 8240 }
-    else if b == 138 { 352 }
-    else if b == 139 { 8249 }
-    else if b == 140 { 338 }
-    else if b == 142 { 381 }
-    else if b == 145 { 8216 }
-    else if b == 146 { 8217 }
-    else if b == 147 { 8220 }
-    else if b == 148 { 8221 }
-    else if b == 149 { 8226 }
-    else if b == 150 { 8211 }
-    else if b == 151 { 8212 }
-    else if b == 152 { 732 }
-    else if b == 153 { 8482 }
-    else if b == 154 { 353 }
-    else if b == 155 { 8250 }
+// PDFDocEncoding byte -> Unicode (PDF 32000 Annex D, Table D.2),
+// the encoding of non-UTF-16 text strings such as Info values.
+// It differs from WinAnsi exactly where it matters: 0x80 is a
+// bullet (not euro), 0xA0 is the euro sign, 0x93/0x94 are the
+// fi/fl ligatures. Undefined slots become U+FFFD.
+fn pdfdoc_codepoint(b: u64) -> u64 {
+    if b >= 32 && b < 127 { b }
+    else if b == 9 || b == 10 || b == 13 { b }
+    else if b == 24 { 728 }
+    else if b == 25 { 711 }
+    else if b == 26 { 710 }
+    else if b == 27 { 729 }
+    else if b == 28 { 733 }
+    else if b == 29 { 175 }
+    else if b == 30 { 731 }
+    else if b == 31 { 730 }
+    else if b == 128 { 8226 }
+    else if b == 129 { 8224 }
+    else if b == 130 { 8225 }
+    else if b == 131 { 8230 }
+    else if b == 132 { 8212 }
+    else if b == 133 { 8211 }
+    else if b == 134 { 402 }
+    else if b == 135 { 8260 }
+    else if b == 136 { 8249 }
+    else if b == 137 { 8250 }
+    else if b == 138 { 8722 }
+    else if b == 139 { 8240 }
+    else if b == 140 { 8222 }
+    else if b == 141 { 8220 }
+    else if b == 142 { 8221 }
+    else if b == 143 { 8216 }
+    else if b == 144 { 8217 }
+    else if b == 145 { 8218 }
+    else if b == 146 { 8482 }
+    else if b == 147 { 64257 }
+    else if b == 148 { 64258 }
+    else if b == 149 { 321 }
+    else if b == 150 { 338 }
+    else if b == 151 { 352 }
+    else if b == 152 { 376 }
+    else if b == 153 { 381 }
+    else if b == 154 { 305 }
+    else if b == 155 { 322 }
     else if b == 156 { 339 }
+    else if b == 157 { 353 }
     else if b == 158 { 382 }
-    else if b == 159 { 376 }
+    else if b == 160 { 8364 }
+    else if b > 160 && b <= 255 { b }
     else { 65533 }
-}
-
-fn char_str(b: u64) -> str {
-    let buf = std.bytes.Bytes.new()
-    buf.push_byte(b.to_u8())
-    buf.to_str() ?? ""
 }
 
 fn octal3(v: u64) -> str {
@@ -668,30 +1219,29 @@ fn octal3(v: u64) -> str {
 }
 
 // Decode a hex string (whitespace ignored) into bytes. Handy for
-// embedding small images in source.
+// embedding small images in source. Single pass with a pending
+// nibble (the old Vec<u64> of digits expanded input 8x), input
+// capped.
 pub fn bytes_from_hex(s: str) -> Result<Vec<u8>, str> {
-    let digits = Vec.new<u64>()
+    if s.len() > 100663296 { return .Err("hex input exceeds cap") }
+    let out = Vec.new<u8>()
+    let pending: i64 = -1
     let i: u64 = 0
     loop {
         if i >= s.len() { break }
         let b = s.byte(i)
-        if b == 32 || b == 10 || b == 13 || b == 9 {
-            i = i + 1
-            continue
-        }
+        i = i + 1
+        if b == 32 || b == 10 || b == 13 || b == 9 { continue }
         let v = hex_val(b)
         if v < 0 { return .Err("invalid hex digit") }
-        digits.push(v.to_u64())
-        i = i + 1
+        if pending < 0 {
+            pending = v
+        } else {
+            out.push((pending * 16 + v).to_u8())
+            pending = -1
+        }
     }
-    if digits.len() % 2 == 1 { return .Err("odd number of hex digits") }
-    let out = Vec.new<u8>()
-    let j: u64 = 0
-    loop {
-        if j >= digits.len() { break }
-        out.push((digits[j] * 16 + digits[j + 1]).to_u8())
-        j = j + 2
-    }
+    if pending >= 0 { return .Err("odd number of hex digits") }
     .Ok(out)
 }
 
@@ -716,10 +1266,12 @@ pub struct PdfInfo {
 }
 
 fn find_bytes(data: Vec<u8>, pat: str, from: u64) -> Option<u64> {
-    if pat.is_empty() || data.len() < pat.len() { return .None }
+    if pat.is_empty() || data.len() < pat.len() || from > data.len() {
+        return .None
+    }
     let i = from
     loop {
-        if i + pat.len() > data.len() { return .None }
+        if i > data.len() - pat.len() { return .None }
         let ok = true
         let j: u64 = 0
         loop {
@@ -733,25 +1285,26 @@ fn find_bytes(data: Vec<u8>, pat: str, from: u64) -> Option<u64> {
 }
 
 fn find_last(data: Vec<u8>, pat: str) -> Option<u64> {
-    let last: u64 = 0
-    let found = false
-    let from: u64 = 0
+    if pat.is_empty() || data.len() < pat.len() { return .None }
+    let i = data.len() - pat.len()
     loop {
-        let hit = find_bytes(data, pat, from)
-        match hit {
-            .None => break,
-            .Some(pos) => {
-                last = pos
-                found = true
-                from = pos + 1
-            },
+        let ok = true
+        let j: u64 = 0
+        loop {
+            if j >= pat.len() { break }
+            if data[i + j] != pat.byte(j) { ok = false; break }
+            j = j + 1
         }
+        if ok { return .Some(i) }
+        if i == 0 { return .None }
+        i = i - 1
     }
-    if found { .Some(last) } else { .None }
 }
 
 fn starts_at(data: Vec<u8>, at: u64, pat: str) -> bool {
-    if at + pat.len() > data.len() { return false }
+    // Guard before adding: at near u64::MAX used to wrap the
+    // length check and index out of bounds.
+    if at > data.len() || pat.len() > data.len() - at { return false }
     let j: u64 = 0
     loop {
         if j >= pat.len() { break }
@@ -761,31 +1314,58 @@ fn starts_at(data: Vec<u8>, at: u64, pat: str) -> bool {
     true
 }
 
+fn is_ws(b: u8) -> bool {
+    b == 32 || b == 10 || b == 13 || b == 9 || b == 0 || b == 12
+}
+
+fn is_delimiter(b: u8) -> bool {
+    is_ws(b) || b == 40 || b == 41 || b == 60 || b == 62 ||
+        b == 91 || b == 93 || b == 123 || b == 125 || b == 47 ||
+        b == 37
+}
+
 fn skip_ws(data: Vec<u8>, at: u64) -> u64 {
+    skip_ws_to(data, at, data.len())
+}
+
+fn skip_ws_to(data: Vec<u8>, at: u64, limit: u64) -> u64 {
     let i = at
+    let lim = if limit > data.len() { data.len() } else { limit }
     loop {
-        if i >= data.len() { break }
-        let b = data[i]
-        if b == 32 || b == 10 || b == 13 || b == 9 || b == 0 || b == 12 {
-            i = i + 1
-        } else { break }
+        if i >= lim { break }
+        if is_ws(data[i]) { i = i + 1 } else { break }
     }
     i
 }
 
-fn parse_uint_at(data: Vec<u8>, at: u64) -> (u64, u64) {
-    let i = skip_ws(data, at)
+// Overflow-checked unsigned parse: (value, end, ok). A digit run
+// that overflows u64 is ok=false, never a wrapped small value
+// (/Count 18446744073709551617 used to read as 1 page).
+fn parse_uint_checked(data: Vec<u8>, at: u64, limit: u64) -> (u64, u64, bool) {
+    let lim = if limit > data.len() { data.len() } else { limit }
+    let i = skip_ws_to(data, at, lim)
     let v: u64 = 0
     let seen = false
     loop {
-        if i >= data.len() { break }
+        if i >= lim { break }
         let b = data[i]
         if b < 48 || b > 57 { break }
-        v = v * 10 + (b - 48).to_u64()
+        let digit = (b - 48).to_u64()
+        if v > (18446744073709551615 - digit) / 10 {
+            return (0, i, false)
+        }
+        v = v * 10 + digit
         seen = true
         i = i + 1
     }
-    if seen { (v, i) } else { (0, at) }
+    (v, i, seen)
+}
+
+fn parse_uint_at(data: Vec<u8>, at: u64) -> (u64, u64) {
+    let (v, end, ok) = parse_uint_checked(data, at, data.len())
+    if ok { (v, end) }
+    else if end > at { (18446744073709551615, end) }
+    else { (0, at) }
 }
 
 fn slice_str(data: Vec<u8>, from: u64, to: u64) -> str {
@@ -796,19 +1376,49 @@ fn slice_str(data: Vec<u8>, from: u64, to: u64) -> str {
         buf.push_byte(data[i])
         i = i + 1
     }
-    buf.to_str() ?? ""
+    buf_to_str(buf)
 }
 
-// Parse a PDF literal string starting at the "(" byte; returns the
-// decoded bytes and the offset just past the closing ")".
-fn parse_literal(data: Vec<u8>, at: u64) -> (Vec<u8>, u64) {
+// Skip a literal string starting at "(" without storing it.
+// Returns (offset past ")", ok); unterminated or absurd nesting
+// is ok=false so scanners fail closed instead of running to EOF.
+fn skip_literal(data: Vec<u8>, at: u64, limit: u64) -> (u64, bool) {
+    let lim = if limit > data.len() { data.len() } else { limit }
+    let i = at + 1
+    let depth: u64 = 1
+    loop {
+        if i >= lim { return (lim, false) }
+        let b = data[i]
+        if b == 92 {
+            i = i + 2
+            continue
+        }
+        if b == 40 {
+            depth = depth + 1
+            if depth > 64 { return (i, false) }
+        }
+        if b == 41 {
+            depth = depth - 1
+            if depth == 0 { return (i + 1, true) }
+        }
+        i = i + 1
+    }
+}
+
+// Parse a PDF literal string starting at the "(" byte, bounded
+// by `limit` and the metadata cap. Returns (bytes, end, ok);
+// unterminated/over-cap strings are ok=false, never a scan to
+// EOF collecting whatever follows.
+fn parse_literal(data: Vec<u8>, at: u64, limit: u64) -> (Vec<u8>, u64, bool) {
+    let lim = if limit > data.len() { data.len() } else { limit }
     let out = Vec.new<u8>()
     let i = at + 1
     let depth: u64 = 1
     loop {
-        if i >= data.len() { break }
+        if i >= lim { return (out, lim, false) }
+        if out.len() > MAX_METADATA_BYTES { return (out, i, false) }
         let b = data[i]
-        if b == 92 && i + 1 < data.len() {
+        if b == 92 && i + 1 < lim {
             let e = data[i + 1]
             if e == 110 { out.push(10); i = i + 2 }
             else if e == 114 { out.push(13); i = i + 2 }
@@ -822,7 +1432,7 @@ fn parse_literal(data: Vec<u8>, at: u64) -> (Vec<u8>, u64) {
                 let k: u64 = 0
                 loop {
                     if k >= 2 { break }
-                    if i + adv >= data.len() { break }
+                    if i + adv >= lim { break }
                     let d = data[i + adv]
                     if d < 48 || d > 55 { break }
                     v = v * 8 + (d - 48).to_u64()
@@ -835,67 +1445,89 @@ fn parse_literal(data: Vec<u8>, at: u64) -> (Vec<u8>, u64) {
                 i = i + 2
             } else if e == 13 {
                 i = i + 2
-                if i < data.len() && data[i] == 10 { i = i + 1 }
+                if i < lim && data[i] == 10 { i = i + 1 }
             } else {
                 out.push(e)
                 i = i + 2
             }
             continue
         }
-        if b == 40 { depth = depth + 1; out.push(b); i = i + 1; continue }
+        if b == 40 {
+            depth = depth + 1
+            if depth > 64 { return (out, i, false) }
+            out.push(b)
+            i = i + 1
+            continue
+        }
         if b == 41 {
             depth = depth - 1
             i = i + 1
-            if depth == 0 { break }
+            if depth == 0 { return (out, i, true) }
             out.push(b)
             continue
         }
         out.push(b)
         i = i + 1
     }
-    (out, i)
 }
 
-fn parse_hex_string(data: Vec<u8>, at: u64) -> (Vec<u8>, u64) {
-    let digits = Vec.new<u64>()
+fn parse_hex_string(data: Vec<u8>, at: u64, limit: u64) -> (Vec<u8>, u64, bool) {
+    let lim = if limit > data.len() { data.len() } else { limit }
+    let out = Vec.new<u8>()
+    let pending: i64 = -1
     let i = at + 1
     loop {
-        if i >= data.len() { break }
+        if i >= lim { return (out, lim, false) }
+        if out.len() > MAX_METADATA_BYTES { return (out, i, false) }
         let b = data[i]
-        if b == 62 { i = i + 1; break }
-        let v = hex_val(b)
-        if v >= 0 { digits.push(v.to_u64()) }
         i = i + 1
+        if b == 62 {
+            if pending >= 0 { out.push((pending * 16).to_u8()) }
+            return (out, i, true)
+        }
+        if is_ws(b) { continue }
+        let v = hex_val(b)
+        if v < 0 { return (out, i, false) }
+        if pending < 0 {
+            pending = v
+        } else {
+            out.push((pending * 16 + v).to_u8())
+            pending = -1
+        }
     }
-    if digits.len() % 2 == 1 { digits.push(0) }
-    let out = Vec.new<u8>()
-    let j: u64 = 0
-    loop {
-        if j >= digits.len() { break }
-        out.push((digits[j] * 16 + digits[j + 1]).to_u8())
-        j = j + 2
-    }
-    (out, i)
 }
 
-// Decode PDF text bytes: UTF-16BE when a BOM leads (surrogate
-// pairs combine into astral code points; a lone surrogate becomes
-// U+FFFD instead of invalid UTF-8 that used to erase the whole
-// metadata value), otherwise WinAnsiEncoding bytes widened to
-// UTF-8 through the WinAnsi table, not Latin-1.
+// Decode PDF text bytes: UTF-16BE/LE when a BOM leads (surrogate
+// pairs combine; lone surrogates and a dangling odd byte become
+// U+FFFD instead of being silently dropped or erasing the whole
+// value), otherwise PDFDocEncoding, the spec encoding for Info
+// text strings -- not WinAnsi.
 fn decode_pdf_text(bs: Vec<u8>) -> str {
     let buf = std.bytes.Bytes.new()
-    if bs.len() >= 2 && bs[0] == 254 && bs[1] == 255 {
+    let big_endian = bs.len() >= 2 && bs[0] == 254 && bs[1] == 255
+    let little_endian = bs.len() >= 2 && bs[0] == 255 && bs[1] == 254
+    if big_endian || little_endian {
         let i: u64 = 2
         loop {
-            if i + 1 >= bs.len() { break }
-            let cp = bs[i].to_u64() * 256 + bs[i + 1].to_u64()
+            if i >= bs.len() { break }
+            if i + 1 >= bs.len() {
+                // Dangling odd byte: visible replacement, not a
+                // silent drop.
+                push_utf8(mut buf, 65533)
+                break
+            }
+            let cp = if big_endian {
+                bs[i].to_u64() * 256 + bs[i + 1].to_u64()
+            } else {
+                bs[i + 1].to_u64() * 256 + bs[i].to_u64()
+            }
             if cp >= 55296 && cp <= 56319 {
-                // High surrogate: combine with a following low
-                // surrogate, else replacement character (and the
-                // following unit is still decoded on its own).
                 if i + 3 < bs.len() {
-                    let lo = bs[i + 2].to_u64() * 256 + bs[i + 3].to_u64()
+                    let lo = if big_endian {
+                        bs[i + 2].to_u64() * 256 + bs[i + 3].to_u64()
+                    } else {
+                        bs[i + 3].to_u64() * 256 + bs[i + 2].to_u64()
+                    }
                     if lo >= 56320 && lo <= 57343 {
                         push_utf8(mut buf,
                             65536 + (cp - 55296) * 1024 + (lo - 56320))
@@ -912,9 +1544,9 @@ fn decode_pdf_text(bs: Vec<u8>) -> str {
             i = i + 2
         }
     } else {
-        for b in bs { push_utf8(mut buf, winansi_codepoint(b.to_u64())) }
+        for b in bs { push_utf8(mut buf, pdfdoc_codepoint(b.to_u64())) }
     }
-    buf.to_str() ?? ""
+    buf_to_str(buf)
 }
 
 fn push_utf8(mut buf: std.bytes.Bytes, cp: u64) {
@@ -935,107 +1567,471 @@ fn push_utf8(mut buf: std.bytes.Bytes, cp: u64) {
     }
 }
 
-fn info_field(data: Vec<u8>, from: u64, to: u64, key: str) -> str {
-    let hit = find_bytes(data, key, from)
-    match hit {
-        .None => "",
-        .Some(pos) => {
-            if pos >= to { return "" }
-            let at = skip_ws(data, pos + key.len())
-            if at < data.len() && data[at] == 40 {
-                let (bs, _end) = parse_literal(data, at)
-                decode_pdf_text(bs)
-            } else if at < data.len() && data[at] == 60 {
-                let (bs, _end) = parse_hex_string(data, at)
-                decode_pdf_text(bs)
-            } else {
-                ""
+// Read a PDF name token at "/" (decoding #xx escapes), bounded
+// by limit. Returns (name without slash, offset past token).
+fn read_name(data: Vec<u8>, at: u64, limit: u64) -> (str, u64) {
+    let lim = if limit > data.len() { data.len() } else { limit }
+    let buf = std.bytes.Bytes.new()
+    let i = at + 1
+    loop {
+        if i >= lim { break }
+        let b = data[i]
+        if is_delimiter(b) { break }
+        if b == 35 && i + 2 < lim {
+            let h1 = hex_val(data[i + 1])
+            let h2 = hex_val(data[i + 2])
+            if h1 >= 0 && h2 >= 0 {
+                buf.push_byte((h1 * 16 + h2).to_u8())
+                i = i + 3
+                continue
             }
+        }
+        buf.push_byte(b)
+        i = i + 1
+        if buf.len() > 256 { break }
+    }
+    (buf_to_str(buf), i)
+}
+
+// Locate an indirect object header "num gen obj" at a token
+// boundary, so object 3 is never matched inside object 13.
+fn find_obj_header(data: Vec<u8>, num: u64, gen: u64) -> Option<u64> {
+    let pat = "${num} ${gen} obj"
+    let from: u64 = 0
+    loop {
+        let hit = find_bytes(data, pat, from)
+        match hit {
+            .None => return .None,
+            .Some(pos) => {
+                let before_ok = pos == 0 || is_ws(data[pos - 1])
+                let after = pos + pat.len()
+                let after_ok = after >= data.len() ||
+                    is_delimiter(data[after])
+                if before_ok && after_ok { return .Some(pos) }
+                from = pos + 1
+            },
+        }
+    }
+}
+
+// Dictionary range of the object at header_pos: from the header
+// to its endobj, or to its stream keyword when it has one.
+fn object_dict_end(data: Vec<u8>, header_pos: u64) -> u64 {
+    let end = match find_bytes(data, "endobj", header_pos) {
+        .Some(p) => p,
+        .None => data.len(),
+    }
+    match find_bytes(data, "stream", header_pos) {
+        .Some(p) => {
+            if p < end && !starts_at(data, p, "stream\n") &&
+                !starts_at(data, p, "stream\r") {
+                end
+            } else if p < end {
+                p
+            } else {
+                end
+            }
+        },
+        .None => end,
+    }
+}
+
+// Parse a string value (literal, hex, or one level of indirect
+// reference) at `at`, bounded by limit. Malformed values yield
+// "" -- never garbage decoded from a dict or a later object.
+fn string_value(data: Vec<u8>, at: u64, limit: u64, depth: u64) -> str {
+    let pos = skip_ws_to(data, at, limit)
+    if pos >= limit || pos >= data.len() { return "" }
+    if data[pos] == 40 {
+        let (bs, _end, ok) = parse_literal(data, pos, limit)
+        if ok { decode_pdf_text(bs) } else { "" }
+    } else if data[pos] == 60 {
+        if pos + 1 < data.len() && data[pos + 1] == 60 { return "" }
+        let (bs, _end, ok) = parse_hex_string(data, pos, limit)
+        if ok { decode_pdf_text(bs) } else { "" }
+    } else if data[pos] >= 48 && data[pos] <= 57 && depth == 0 {
+        // Indirect reference "num gen R" to a string object.
+        let (num, e1, ok1) = parse_uint_checked(data, pos, limit)
+        let (gen, e2, ok2) = parse_uint_checked(data, e1, limit)
+        let rpos = skip_ws_to(data, e2, limit)
+        if !ok1 || !ok2 || rpos >= data.len() || data[rpos] != 82 {
+            return ""
+        }
+        match find_obj_header(data, num, gen) {
+            .None => "",
+            .Some(hpos) => {
+                let vpos = skip_ws(data, hpos + "${num} ${gen} obj".len())
+                string_value(data, vpos, object_dict_end(data, hpos), 1)
+            },
+        }
+    } else {
+        ""
+    }
+}
+
+
+// If a content stream starts at pos, return the offset just
+// past its endstream; scanners use this so tokens inside stream
+// bytes never match dictionary names.
+fn stream_skip(data: Vec<u8>, pos: u64, limit: u64) -> Option<u64> {
+    if starts_at(data, pos, "stream\n") ||
+        starts_at(data, pos, "stream\r") {
+        let tail_of_end = pos >= 3 && data[pos - 3] == 101 &&
+            data[pos - 2] == 110 && data[pos - 1] == 100
+        if !tail_of_end {
+            match find_bytes(data, "endstream", pos) {
+                .Some(epos) => {
+                    let end = epos + 9
+                    return .Some(if end > limit { limit } else { end })
+                },
+                .None => return .Some(limit),
+            }
+        }
+    }
+    .None
+}
+
+// Read one Info field by exact name token within [from, to).
+// Literal/hex strings inside other values are skipped, so
+// /Subject (/Title (fake)) and /TitleX cannot shadow /Title.
+fn info_field(data: Vec<u8>, from: u64, to: u64, key: str) -> str {
+    let want = key[1..key.len()].clone()
+    let i = from
+    loop {
+        if i >= to || i >= data.len() { return "" }
+        match stream_skip(data, i, to) {
+            .Some(end) => { i = end; continue },
+            .None => {},
+        }
+        let b = data[i]
+        if b == 40 {
+            let (end, ok) = skip_literal(data, i, to)
+            if !ok { return "" }
+            i = end
+            continue
+        }
+        if b == 60 {
+            if i + 1 < data.len() && data[i + 1] == 60 {
+                i = i + 2
+                continue
+            }
+            let (_bs, end, ok) = parse_hex_string(data, i, to)
+            if !ok { return "" }
+            i = end
+            continue
+        }
+        if b == 47 {
+            let (name, end) = read_name(data, i, to)
+            if name == want {
+                return string_value(data, end, to, 0)
+            }
+            i = end
+            continue
+        }
+        i = i + 1
+    }
+}
+
+// Find "key num gen R" by exact name token within [from, to).
+fn ref_field(data: Vec<u8>, from: u64, to: u64, key: str) -> (u64, u64, bool) {
+    let want = key[1..key.len()].clone()
+    let i = from
+    loop {
+        if i >= to || i >= data.len() { return (0, 0, false) }
+        match stream_skip(data, i, to) {
+            .Some(end) => { i = end; continue },
+            .None => {},
+        }
+        let b = data[i]
+        if b == 40 {
+            let (end, ok) = skip_literal(data, i, to)
+            if !ok { return (0, 0, false) }
+            i = end
+            continue
+        }
+        if b == 60 {
+            if i + 1 < data.len() && data[i + 1] == 60 {
+                i = i + 2
+                continue
+            }
+            let (_bs, end, ok) = parse_hex_string(data, i, to)
+            if !ok { return (0, 0, false) }
+            i = end
+            continue
+        }
+        if b == 47 {
+            let (name, end) = read_name(data, i, to)
+            if name == want {
+                let (num, e1, ok1) = parse_uint_checked(data, end, to)
+                let (gen, e2, ok2) = parse_uint_checked(data, e1, to)
+                let rpos = skip_ws_to(data, e2, to)
+                if ok1 && ok2 && rpos < data.len() && data[rpos] == 82 &&
+                    (rpos + 1 >= data.len() || is_delimiter(data[rpos + 1])) {
+                    return (num, gen, true)
+                }
+                return (0, 0, false)
+            }
+            i = end
+            continue
+        }
+        i = i + 1
+    }
+}
+
+
+// Find "key <int>" by exact name token within [from, to).
+fn int_field(data: Vec<u8>, from: u64, to: u64, key: str) -> (u64, bool) {
+    let want = key[1..key.len()].clone()
+    let i = from
+    loop {
+        if i >= to || i >= data.len() { return (0, false) }
+        match stream_skip(data, i, to) {
+            .Some(end) => { i = end; continue },
+            .None => {},
+        }
+        let b = data[i]
+        if b == 40 {
+            let (end, ok) = skip_literal(data, i, to)
+            if !ok { return (0, false) }
+            i = end
+            continue
+        }
+        if b == 60 {
+            if i + 1 < data.len() && data[i + 1] == 60 {
+                i = i + 2
+                continue
+            }
+            let (_bs, end, ok) = parse_hex_string(data, i, to)
+            if !ok { return (0, false) }
+            i = end
+            continue
+        }
+        if b == 47 {
+            let (name, end) = read_name(data, i, to)
+            if name == want {
+                let (v, _e, ok) = parse_uint_checked(data, end, to)
+                return (v, ok)
+            }
+            i = end
+            continue
+        }
+        i = i + 1
+    }
+}
+
+// Does the dict in [from, to) carry /Type /<want> as exact name
+// tokens (skipping strings)?
+fn dict_has_type(data: Vec<u8>, from: u64, to: u64, want: str) -> bool {
+    let i = from
+    loop {
+        if i >= to || i >= data.len() { return false }
+        match stream_skip(data, i, to) {
+            .Some(end) => { i = end; continue },
+            .None => {},
+        }
+        let b = data[i]
+        if b == 40 {
+            let (end, ok) = skip_literal(data, i, to)
+            if !ok { return false }
+            i = end
+            continue
+        }
+        if b == 60 {
+            if i + 1 < data.len() && data[i + 1] == 60 {
+                i = i + 2
+                continue
+            }
+            let (_bs, end, ok) = parse_hex_string(data, i, to)
+            if !ok { return false }
+            i = end
+            continue
+        }
+        if b == 47 {
+            let (name, end) = read_name(data, i, to)
+            if name == "Type" {
+                let vpos = skip_ws_to(data, end, to)
+                if vpos < data.len() && data[vpos] == 47 {
+                    let (value, _vend) = read_name(data, vpos, to)
+                    return value == want
+                }
+                return false
+            }
+            i = end
+            continue
+        }
+        i = i + 1
+    }
+}
+
+// Next content-stream start at or after `from`: a "stream"
+// keyword (not the tail of "endstream") followed by EOL.
+fn find_stream_start(data: Vec<u8>, from: u64) -> Option<u64> {
+    let pos = from
+    loop {
+        let hit = find_bytes(data, "stream", pos)
+        match hit {
+            .None => return .None,
+            .Some(p) => {
+                let tail_of_end = p >= 3 &&
+                    data[p - 3] == 101 && data[p - 2] == 110 &&
+                    data[p - 1] == 100
+                let eol = p + 6 < data.len() &&
+                    (data[p + 6] == 10 || data[p + 6] == 13)
+                if !tail_of_end && eol { return .Some(p) }
+                pos = p + 6
+            },
+        }
+    }
+}
+
+// Page count, linear time. The page-tree /Count is accepted
+// only as an exact name token inside the same dictionary
+// (bounded window to the dict end), as a direct integer (an
+// indirect "5 0 R" is not a count), overflow-checked and
+// capped. Content streams are skipped so /Type /Page text
+// inside a stream cannot forge the fallback count; /PageMode
+// and friends fail the name-boundary check. PDFs whose page
+// tree lives in a compressed object stream report the fallback
+// (possibly 0) -- a documented limit, not a forged number.
+fn count_pages(data: Vec<u8>) -> u64 {
+    let fallback: u64 = 0
+    let pos: u64 = 0
+    loop {
+        let thit = find_bytes(data, "/Type", pos)
+        let tpos = match thit {
+            .None => break,
+            .Some(p) => p,
+        }
+        match find_stream_start(data, pos) {
+            .Some(spos) => {
+                if spos < tpos {
+                    match find_bytes(data, "endstream", spos) {
+                        .Some(epos) => {
+                            pos = epos + 9
+                            continue
+                        },
+                        .None => break,
+                    }
+                }
+            },
+            .None => {},
+        }
+        // "/Type" must be a whole name token, and its value too.
+        let after_type = tpos + 5
+        if after_type < data.len() && !is_delimiter(data[after_type]) {
+            pos = after_type
+            continue
+        }
+        let vpos = skip_ws(data, after_type)
+        if vpos >= data.len() || data[vpos] != 47 {
+            pos = after_type
+            continue
+        }
+        let (value, vend) = read_name(data, vpos, data.len())
+        if value == "Pages" {
+            // /Count within this dict only: window ends at the
+            // dict close or 8 KiB, whichever comes first. The
+            // old code searched to EOF per /Pages (quadratic)
+            // and took any later object's /Count.
+            let window_end = match find_bytes(data, ">>", vend) {
+                .Some(p) => {
+                    if p < vend + 8192 { p } else { vend + 8192 }
+                },
+                .None => vend + 8192,
+            }
+            let cpos = vend
+            loop {
+                let chit = find_bytes(data, "/Count", cpos)
+                match chit {
+                    .None => break,
+                    .Some(cp) => {
+                        if cp >= window_end { break }
+                        let after = cp + 6
+                        if after < data.len() &&
+                            !is_delimiter(data[after]) {
+                            cpos = after
+                            continue
+                        }
+                        let (v, e1, ok) =
+                            parse_uint_checked(data, after, window_end)
+                        if !ok || v == 0 || v > 1000000 {
+                            cpos = after
+                            continue
+                        }
+                        // "5 0 R" is a reference, not a count.
+                        let (second, e2, ok2) =
+                            parse_uint_checked(data, e1, window_end)
+                        let rpos = skip_ws_to(data, e2, window_end)
+                        if ok2 && rpos < data.len() && data[rpos] == 82 {
+                            cpos = after
+                            continue
+                        }
+                        let _unused = second
+                        return v
+                    },
+                }
+            }
+        } else if value == "Page" {
+            if fallback < 1000000 { fallback = fallback + 1 }
+        }
+        pos = vend
+    }
+    fallback
+}
+
+// Header within the first 1024 bytes (PDF allows leading
+// garbage), with a real M.m version. Returns (offset, version).
+fn pdf_header(data: Vec<u8>) -> (u64, str, bool) {
+    if data.len() > MAX_PDF_BYTES { return (0, "", false) }
+    let limit = if data.len() < 1024 { data.len() } else { 1024 }
+    let hit = find_bytes(data, "%PDF-", 0)
+    match hit {
+        .None => (0, "", false),
+        .Some(pos) => {
+            if pos >= limit || pos + 8 > data.len() {
+                return (0, "", false)
+            }
+            let d1 = data[pos + 5]
+            let dot = data[pos + 6]
+            let d2 = data[pos + 7]
+            if d1 < 48 || d1 > 57 || dot != 46 || d2 < 48 || d2 > 57 {
+                return (0, "", false)
+            }
+            (pos, slice_str(data, pos + 5, pos + 8), true)
         },
     }
 }
 
-fn count_pages(data: Vec<u8>) -> u64 {
-    // Prefer the page-tree /Count.
-    let from: u64 = 0
-    loop {
-        let hit = find_bytes(data, "/Type", from)
-        match hit {
-            .None => break,
-            .Some(pos) => {
-                let at = skip_ws(data, pos + 5)
-                if starts_at(data, at, "/Pages") {
-                    let chit = find_bytes(data, "/Count", pos)
-                    match chit {
-                        .Some(cpos) => {
-                            let (v, _e) = parse_uint_at(data, cpos + 6)
-                            if v > 0 { return v }
-                        },
-                        .None => {},
-                    }
-                }
-                from = pos + 5
-            },
-        }
-    }
-    // Fall back to counting page objects.
-    let count: u64 = 0
-    let from2: u64 = 0
-    loop {
-        let hit = find_bytes(data, "/Type", from2)
-        match hit {
-            .None => break,
-            .Some(pos) => {
-                let at = skip_ws(data, pos + 5)
-                if starts_at(data, at, "/Page") && !starts_at(data, at, "/Pages") {
-                    count = count + 1
-                }
-                from2 = pos + 5
-            },
-        }
-    }
-    count
-}
-
-// Parse header, page count, and document-info metadata. Metadata is
-// read from the trailer's /Info object when one is referenced, and
-// from the whole file otherwise.
+// Parse header, page count, and document-info metadata. Metadata
+// is read from the trailer's /Info object when one is referenced
+// (classic trailer or xref-stream dict), and from the whole file
+// otherwise.
 pub fn parse(data: Vec<u8>) -> Result<PdfInfo, str> {
-    if data.len() < 8 || !starts_at(data, 0, "%PDF-") {
-        return .Err("not a PDF: bad header")
-    }
+    let (_hoff, version, hok) = pdf_header(data)
+    if !hok { return .Err("not a PDF: bad header") }
     let info = PdfInfo {}
-    info.version = slice_str(data, 5, 8)
+    info.version = version
     info.page_count = count_pages(data)
 
     let from: u64 = 0
     let to = data.len()
-    let trailer = find_last(data, "trailer")
-    match trailer {
-        .Some(tpos) => {
-            let ihit = find_bytes(data, "/Info", tpos)
-            match ihit {
-                .Some(ipos) => {
-                    let (num, _e) = parse_uint_at(data, ipos + 5)
-                    if num > 0 {
-                        let ohit = find_bytes(data, "${num} 0 obj", 0)
-                        match ohit {
-                            .Some(opos) => {
-                                from = opos
-                                let ehit = find_bytes(data, "endobj", opos)
-                                match ehit {
-                                    .Some(epos) => { to = epos },
-                                    .None => {},
-                                }
-                            },
-                            .None => {},
-                        }
-                    }
-                },
-                .None => {},
-            }
+    // Locate /Info: classic trailer first, then anywhere in the
+    // last 64 KiB (xref-stream dicts carry it there).
+    let search_from = match find_last(data, "trailer") {
+        .Some(p) => p,
+        .None => {
+            if data.len() > 65536 { data.len() - 65536 } else { 0 }
         },
-        .None => {},
+    }
+    let (num, gen, found) = ref_field(data, search_from, data.len(), "/Info")
+    if found && num > 0 {
+        match find_obj_header(data, num, gen) {
+            .Some(opos) => {
+                from = opos
+                to = object_dict_end(data, opos)
+            },
+            .None => {},
+        }
     }
 
     info.title = info_field(data, from, to, "/Title")
@@ -1048,47 +2044,262 @@ pub fn parse(data: Vec<u8>) -> Result<PdfInfo, str> {
 }
 
 pub fn parse_file(path: str) -> Result<PdfInfo, str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    // Cap before reading: stat first, refuse oversize files
+    // instead of loading them whole.
+    let st = std.sys.Fs.stat(path)?
+    if st.len > MAX_PDF_BYTES {
+        return .Err("PDF file exceeds size cap")
+    }
     let data = std.sys.Fs.read(path)?
+    if data.len() > MAX_PDF_BYTES {
+        return .Err("PDF file exceeds size cap")
+    }
     parse(data)
 }
 
-// Structural check: header, EOF marker, startxref pointing at the
-// xref table, and every in-use xref offset landing exactly on its
-// "N 0 obj" header.
-pub fn validate(data: Vec<u8>) -> Result<bool, str> {
-    if data.len() < 8 || !starts_at(data, 0, "%PDF-") {
-        return .Err("bad header")
+// Active-content names that make `validate` fail closed. A
+// structural gate that waves through /OpenAction JavaScript is
+// false assurance; documents needing these are not "valid" for
+// the security-gate use this function documents.
+fn has_active_content(data: Vec<u8>) -> bool {
+    let pos: u64 = 0
+    loop {
+        if pos >= data.len() { return false }
+        let b = data[pos]
+        if b == 40 {
+            let (end, ok) = skip_literal(data, pos, data.len())
+            if !ok { return true }
+            pos = end
+            continue
+        }
+        if b == 60 {
+            if pos + 1 < data.len() && data[pos + 1] == 60 {
+                pos = pos + 2
+                continue
+            }
+            let (_bs, end, ok) = parse_hex_string(data, pos, data.len())
+            if !ok { return true }
+            pos = end
+            continue
+        }
+        if starts_at(data, pos, "stream\n") ||
+            starts_at(data, pos, "stream\r") {
+            let tail_of_end = pos >= 3 && data[pos - 3] == 101 &&
+                data[pos - 2] == 110 && data[pos - 1] == 100
+            if !tail_of_end {
+                match find_bytes(data, "endstream", pos) {
+                    .Some(epos) => {
+                        pos = epos + 9
+                        continue
+                    },
+                    .None => return true,
+                }
+            }
+        }
+        if b == 47 {
+            let (name, end) = read_name(data, pos, data.len())
+            if name == "OpenAction" || name == "AA" ||
+                name == "JavaScript" || name == "JS" ||
+                name == "Launch" {
+                return true
+            }
+            pos = end
+            continue
+        }
+        pos = pos + 1
     }
-    let eof = find_last(data, "%%EOF")
-    if eof is .None { return .Err("EOF marker not found") }
-    let sx = find_last(data, "startxref")
-    let sx_pos = match sx {
+}
+
+// Parse "num gen obj" exactly at offset. Returns (num, gen, ok).
+fn obj_header_at(data: Vec<u8>, at: u64) -> (u64, u64, bool) {
+    let (num, e1, ok1) = parse_uint_checked(data, at, data.len())
+    if !ok1 || e1 == at { return (0, 0, false) }
+    let (gen, e2, ok2) = parse_uint_checked(data, e1, data.len())
+    if !ok2 { return (0, 0, false) }
+    let opos = skip_ws(data, e2)
+    if starts_at(data, opos, "obj") &&
+        (opos + 3 >= data.len() || is_delimiter(data[opos + 3])) {
+        (num, gen, true)
+    } else {
+        (0, 0, false)
+    }
+}
+
+fn check_root(data: Vec<u8>, from: u64, to: u64) -> Result<bool, str> {
+    let (num, gen, found) = ref_field(data, from, to, "/Root")
+    if !found || num == 0 {
+        return .Err("trailer has no /Root reference")
+    }
+    match find_obj_header(data, num, gen) {
+        .None => .Err("trailer /Root object not found"),
+        .Some(hpos) => {
+            if dict_has_type(data, hpos, object_dict_end(data, hpos), "Catalog") {
+                .Ok(true)
+            } else {
+                .Err("trailer /Root is not a catalog")
+            }
+        },
+    }
+}
+
+// Strict structural + active-content gate: header (within the
+// first 1024 bytes), %%EOF as the last non-whitespace content,
+// startxref (overflow-checked) pointing at a classic xref table
+// (every subsection, entry format, generation numbers, offsets
+// landing on matching object headers) or an xref-stream object
+// (/Type /XRef with /Size and /Root; its compressed entries are
+// not decoded -- documented limit), trailer /Size and /Root
+// resolving to a catalog, /Info resolving when present, and no
+// /OpenAction, /AA, /JavaScript, /JS, or /Launch anywhere
+// outside content streams.
+pub fn validate(data: Vec<u8>) -> Result<bool, str> {
+    let (_hoff, _version, hok) = pdf_header(data)
+    if !hok { return .Err("bad header") }
+    let eof = match find_last(data, "%%EOF") {
+        .None => return .Err("EOF marker not found"),
+        .Some(p) => p,
+    }
+    let tail = eof + 5
+    loop {
+        if tail >= data.len() { break }
+        if !is_ws(data[tail]) {
+            return .Err("trailing data after %%EOF")
+        }
+        tail = tail + 1
+    }
+    let sx_pos = match find_last(data, "startxref") {
         .None => return .Err("startxref not found"),
         .Some(p) => p,
     }
-    let (xref_at, _e) = parse_uint_at(data, sx_pos + 9)
-    if !starts_at(data, xref_at, "xref") {
-        return .Err("startxref does not point at the xref table")
+    if sx_pos > eof { return .Err("startxref after EOF marker") }
+    let (xref_at, _e, xok) = parse_uint_checked(data, sx_pos + 9, eof)
+    if !xok || xref_at >= data.len() {
+        return .Err("invalid startxref value")
     }
-    let at = skip_ws(data, xref_at + 4)
-    let (first, e1) = parse_uint_at(data, at)
-    let (count, e2) = parse_uint_at(data, e1)
-    if count == 0 { return .Err("empty xref table") }
-    let entry = skip_ws(data, e2)
-    let i: u64 = 0
-    loop {
-        if i >= count { break }
-        if entry + 20 > data.len() { return .Err("truncated xref table") }
-        let (offset, _oe) = parse_uint_at(data, entry)
-        let kind = data[entry + 17]
-        let obj_num = first + i
-        if kind == 110 {
-            if !starts_at(data, offset, "${obj_num} 0 obj") {
-                return .Err("xref offset for object ${obj_num} is wrong")
+    if has_active_content(data) {
+        return .Err("active content action present")
+    }
+    if starts_at(data, xref_at, "xref") &&
+        (xref_at + 4 >= data.len() || is_delimiter(data[xref_at + 4])) {
+        validate_classic_xref(data, xref_at, sx_pos)
+    } else {
+        // Xref stream: startxref points at its object header.
+        let (num, gen, ok) = obj_header_at(data, xref_at)
+        if !ok {
+            return .Err("startxref does not point at the xref table")
+        }
+        let _unused = num
+        let _unused2 = gen
+        let dend = object_dict_end(data, xref_at)
+        if !dict_has_type(data, xref_at, dend, "XRef") {
+            return .Err("startxref does not point at an xref stream")
+        }
+        match check_root(data, xref_at, dend) {
+            .Err(m) => return .Err(m.clone()),
+            .Ok(_) => {},
+        }
+        let (inum, igen, ifound) = ref_field(data, xref_at, dend, "/Info")
+        if ifound && inum > 0 {
+            match find_obj_header(data, inum, igen) {
+                .None => return .Err("trailer /Info object not found"),
+                .Some(_) => {},
             }
         }
-        entry = entry + 20
-        i = i + 1
+        .Ok(true)
+    }
+}
+
+fn validate_classic_xref(data: Vec<u8>, xref_at: u64, sx_pos: u64) -> Result<bool, str> {
+    let at = skip_ws(data, xref_at + 4)
+    let total_entries: u64 = 0
+    let max_obj: u64 = 0
+    let subsections: u64 = 0
+    loop {
+        if starts_at(data, at, "trailer") { break }
+        subsections = subsections + 1
+        if subsections > 1024 {
+            return .Err("too many xref subsections")
+        }
+        let (first, e1, ok1) = parse_uint_checked(data, at, sx_pos)
+        let (count, e2, ok2) = parse_uint_checked(data, e1, sx_pos)
+        if !ok1 || !ok2 || count == 0 {
+            return .Err("invalid xref subsection header")
+        }
+        if first > 2000000 || count > 2000000 ||
+            total_entries + count > 2000000 {
+            return .Err("xref table exceeds object cap")
+        }
+        total_entries = total_entries + count
+        if first + count > max_obj { max_obj = first + count }
+        let entry = skip_ws(data, e2)
+        let i: u64 = 0
+        loop {
+            if i >= count { break }
+            if entry + 20 > data.len() {
+                return .Err("truncated xref table")
+            }
+            // Entry: 10-digit offset, space, 5-digit generation,
+            // space, n/f, two-byte EOL.
+            let digits_ok = true
+            let k: u64 = 0
+            loop {
+                if k >= 10 { break }
+                let b = data[entry + k]
+                if b < 48 || b > 57 { digits_ok = false }
+                k = k + 1
+            }
+            let k2: u64 = 0
+            loop {
+                if k2 >= 5 { break }
+                let b = data[entry + 11 + k2]
+                if b < 48 || b > 57 { digits_ok = false }
+                k2 = k2 + 1
+            }
+            let eol_ok = (data[entry + 18] == 32 && data[entry + 19] == 10) ||
+                (data[entry + 18] == 13 && data[entry + 19] == 10) ||
+                (data[entry + 18] == 32 && data[entry + 19] == 13)
+            if !digits_ok || data[entry + 10] != 32 ||
+                data[entry + 16] != 32 || !eol_ok {
+                return .Err("malformed xref entry")
+            }
+            let kind = data[entry + 17]
+            if kind != 110 && kind != 102 {
+                return .Err("malformed xref entry kind")
+            }
+            if kind == 110 {
+                let (offset, _oe, ook) =
+                    parse_uint_checked(data, entry, entry + 10)
+                let (gen, _ge, gok) =
+                    parse_uint_checked(data, entry + 11, entry + 16)
+                if !ook || !gok || offset >= data.len() {
+                    return .Err("xref offset out of range")
+                }
+                let (onum, ogen, hok) = obj_header_at(data, offset)
+                if !hok || onum != first + i || ogen != gen {
+                    return .Err("xref offset for object ${first + i} is wrong")
+                }
+            }
+            entry = entry + 20
+            i = i + 1
+        }
+        at = skip_ws(data, entry)
+        if at >= sx_pos { return .Err("xref trailer not found") }
+    }
+    // Trailer dict runs from "trailer" to the startxref keyword.
+    let (size, size_ok) = int_field(data, at, sx_pos, "/Size")
+    if !size_ok || size < max_obj || size > 2000001 {
+        return .Err("trailer /Size disagrees with xref table")
+    }
+    match check_root(data, at, sx_pos) {
+        .Err(m) => return .Err(m.clone()),
+        .Ok(_) => {},
+    }
+    let (inum, igen, ifound) = ref_field(data, at, sx_pos, "/Info")
+    if ifound && inum > 0 {
+        match find_obj_header(data, inum, igen) {
+            .None => return .Err("trailer /Info object not found"),
+            .Some(_) => {},
+        }
     }
     .Ok(true)
 }
