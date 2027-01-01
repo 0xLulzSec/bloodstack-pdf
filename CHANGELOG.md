@@ -5,6 +5,18 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
 
 ## [Unreleased]
 
+- Honest limits eliminated: xref streams are fully decoded
+  (pure-Blood FlateDecode inflate -- stored/fixed/dynamic
+  Huffman, Adler-32, output caps -- plus TIFF/PNG DecodeParms
+  predictors), with `/W`, `/Index`, entry types 0/1/2, `/Prev`
+  chains, and hybrid `/XRefStm` validated fail-closed; object
+  streams are strictly decoded so a compressed page tree,
+  catalog, and Info dictionary resolve (and active content
+  inside one is caught); ZapfDingbats maps the complete Adobe
+  encoding table instead of ASCII alone. Page counting no
+  longer rescans for stream starts per `/Type` (quadratic on
+  many-dict files). 33 tests.
+
 - Hardening (QC pass): fail-closed numeric handling (NaN/Inf/huge
   values can no longer panic `fmt` or reach a content stream);
   linear-time text escaping and page assembly with size caps;

@@ -96,7 +96,10 @@ encoded as WinAnsi: Latin-1 characters (é, ü, ñ, …) and common
 typographic punctuation (—, –, “ ”, ‘ ’, …) map to their WinAnsi
 slots; other code points render as `?`. Symbol text maps Greek
 letters and common math symbols to the Symbol encoding, and
-ZapfDingbats takes its pictographic ASCII codes. Drawing calls
+ZapfDingbats maps the full Adobe ZapfDingbats encoding
+(✓, ❤, ①, ➔, bracket ornaments, circled digits, arrows;
+variation selectors are dropped), with ASCII pictographic
+codes still passing through. Drawing calls
 with non-finite (NaN/Inf) or out-of-range geometry are dropped
 instead of emitting invalid operators; page sizes are clamped to
 the PDF user-space limit (14400 pt per side).
@@ -163,8 +166,13 @@ let info = bloodstack_pdf.parse(bytes)   // Result<PdfInfo, str>
 ```
 
 Page count comes from the page tree's `/Count` (exact name token,
-same dictionary, direct integer, overflow-checked), falling back
-to counting page objects outside content streams. Metadata is
+same dictionary, direct integer, overflow-checked) -- including
+a page tree compressed in an object stream -- falling back
+to counting page objects (raw and compressed) outside content
+streams. Object streams are decoded strictly (`/N`/`/First`
+header, FlateDecode, predictor); a malformed one contributes
+nothing rather than a forged count, and a compressed catalog
+or Info dictionary resolves for `/Root`/`/Info`. Metadata is
 read from the trailer's `/Info` object by exact name token;
 literal, hex, and indirect string values are decoded, including
 UTF-16BE/LE with a byte-order mark and PDFDocEncoding otherwise.
@@ -179,17 +187,23 @@ entry (including generation numbers) landing on its object
 header, trailer `/Size` and a `/Root` that resolves to a catalog,
 and no active-content actions (`/OpenAction`, `/AA`,
 `/JavaScript`, `/JS`, `/Launch`) outside content streams.
-Xref-stream files are checked structurally (`/Type /XRef`,
-`/Size`, `/Root`); their compressed entries are not decoded.
-
-The parser does not decode object streams (a page tree hidden in
-one reports the fallback count) and does not extract page text.
+Xref streams are fully decoded and checked: FlateDecode
+(pure-Blood zlib/inflate with Adler-32 verification and output
+caps) plus DecodeParms predictors (TIFF and PNG 10-15), `/W`
+field widths, `/Index` subsections, and entry types 0/1/2 --
+type-1 offsets must land on the matching object header and
+type-2 entries must resolve into the claimed object stream at
+the claimed index. The whole `/Prev` chain and hybrid
+`/XRefStm` streams are validated (cycle/depth capped), a
+malformed object stream rejects the file, and active content
+hidden inside an object stream is caught. The parser does not
+extract page text.
 
 ## Development
 
 ```bash
 blood check
-blood test    # 29 tests
+blood test    # 33 tests
 cd examples && blood run     # writes sample.pdf (2 pages, shapes + JPEG) and parses it back
 ```
 

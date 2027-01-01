@@ -1036,8 +1036,8 @@ pub fn escape_text(s: str) -> str {
 }
 
 // Escape for a specific core font. Symbol has its own encoding
-// (Greek letters live at ASCII letter codes), ZapfDingbats is
-// pictographic ASCII; feeding either WinAnsi bytes renders the
+// (Greek letters live at ASCII letter codes), ZapfDingbats has
+// its own pictograph encoding; feeding either WinAnsi bytes renders the
 // wrong glyphs, so they get their own mapping.
 pub fn escape_text_font(f: Font, s: str) -> str {
     let idx = font_index(f)
@@ -1056,7 +1056,7 @@ fn escape_mapped(s: str, mode: u64) -> str {
         let byte = if mode == 1 { symbol_byte(cp) }
             else if mode == 2 { zapf_byte(cp) }
             else { winansi_byte(cp) }
-        push_escaped_byte(mut buf, byte)
+        if byte != 0 || mode != 2 { push_escaped_byte(mut buf, byte) }
     }
     buf_to_str(buf)
 }
@@ -1122,8 +1122,59 @@ fn symbol_byte(cp: u64) -> u64 {
     63
 }
 
+// Unicode -> ZapfDingbats encoding byte (Adobe ZapfDingbats
+// encoding vector, PDF 32000 Annex D): the complete assigned
+// table, not ASCII alone. Codes 0x20..0x7E are the pictographs
+// whose Unicode values run U+2701.. in blocks (with the
+// telephone/star/square exceptions listed), 0x80..0x8D the
+// bracket ornaments (modern U+2768..U+2775 and the legacy
+// corporate-use U+F8D7..U+F8E4 both map), 0xA1..0xFE hearts,
+// suits, circled digits, and arrows. Unassigned slots
+// (0x8E..0xA0, 0xF0; U+27B0) and every other code point become
+// "?". ASCII printable passes through as the pictographic code
+// itself, and a variation selector after a dingbat (e.g.
+// U+2764 U+FE0F) is dropped (return 0) instead of printing "?".
 fn zapf_byte(cp: u64) -> u64 {
-    if cp >= 32 && cp < 127 { cp } else { 63 }
+    if cp == 65038 || cp == 65039 { return 0 }
+    if cp == 160 { return 32 }
+    if cp >= 32 && cp < 127 { return cp }
+    if cp >= 9985 && cp <= 9988 { return 33 + (cp - 9985) }
+    if cp == 9742 { return 37 }
+    if cp >= 9990 && cp <= 9993 { return 38 + (cp - 9990) }
+    if cp == 9755 { return 42 }
+    if cp == 9758 { return 43 }
+    if cp >= 9996 && cp <= 10023 { return 44 + (cp - 9996) }
+    if cp == 9733 { return 72 }
+    if cp >= 10025 && cp <= 10059 { return 73 + (cp - 10025) }
+    if cp == 9679 { return 108 }
+    if cp == 10061 { return 109 }
+    if cp == 9632 { return 110 }
+    if cp >= 10063 && cp <= 10066 { return 111 + (cp - 10063) }
+    if cp == 9650 { return 115 }
+    if cp == 9660 { return 116 }
+    if cp == 9670 { return 117 }
+    if cp == 10070 { return 118 }
+    if cp == 9687 { return 119 }
+    if cp >= 10072 && cp <= 10078 { return 120 + (cp - 10072) }
+    if cp >= 10088 && cp <= 10101 { return 128 + (cp - 10088) }
+    if cp >= 63703 && cp <= 63716 { return 128 + (cp - 63703) }
+    if cp >= 10081 && cp <= 10087 { return 161 + (cp - 10081) }
+    if cp == 9827 { return 168 }
+    if cp == 9830 { return 169 }
+    if cp == 9829 { return 170 }
+    if cp == 9824 { return 171 }
+    if cp >= 9312 && cp <= 9321 { return 172 + (cp - 9312) }
+    if cp >= 10102 && cp <= 10111 { return 182 + (cp - 10102) }
+    if cp >= 10112 && cp <= 10121 { return 192 + (cp - 10112) }
+    if cp >= 10122 && cp <= 10131 { return 202 + (cp - 10122) }
+    if cp == 10132 { return 212 }
+    if cp == 8594 { return 213 }
+    if cp == 8596 { return 214 }
+    if cp == 8597 { return 215 }
+    if cp >= 10136 && cp <= 10143 { return 216 + (cp - 10136) }
+    if cp >= 10144 && cp <= 10159 { return 224 + (cp - 10144) }
+    if cp >= 10161 && cp <= 10174 { return 241 + (cp - 10161) }
+    63
 }
 
 // Unicode code point -> WinAnsiEncoding byte (PDF 32000 Annex D).
@@ -1890,31 +1941,49 @@ fn find_stream_start(data: Vec<u8>, from: u64) -> Option<u64> {
 // indirect "5 0 R" is not a count), overflow-checked and
 // capped. Content streams are skipped so /Type /Page text
 // inside a stream cannot forge the fallback count; /PageMode
-// and friends fail the name-boundary check. PDFs whose page
-// tree lives in a compressed object stream report the fallback
-// (possibly 0) -- a documented limit, not a forged number.
-fn count_pages(data: Vec<u8>) -> u64 {
+// and friends fail the name-boundary check. Returns
+// (count, from_page_tree, fallback_page_objects).
+fn count_pages_in(data: Vec<u8>) -> (u64, bool, u64) {
     let fallback: u64 = 0
     let pos: u64 = 0
+    // Next stream start is cached and only rescanned after it
+    // is passed; searching from pos per /Type was quadratic on
+    // files with many page-tree dicts and no streams.
+    let stream_pos: u64 = 0
+    let have_stream = false
+    match find_stream_start(data, 0) {
+        .Some(p) => { stream_pos = p; have_stream = true },
+        .None => {},
+    }
     loop {
         let thit = find_bytes(data, "/Type", pos)
         let tpos = match thit {
             .None => break,
             .Some(p) => p,
         }
-        match find_stream_start(data, pos) {
-            .Some(spos) => {
-                if spos < tpos {
-                    match find_bytes(data, "endstream", spos) {
-                        .Some(epos) => {
-                            pos = epos + 9
-                            continue
+        if have_stream && stream_pos < pos {
+            have_stream = false
+            match find_stream_start(data, pos) {
+                .Some(p) => { stream_pos = p; have_stream = true },
+                .None => {},
+            }
+        }
+        if have_stream && stream_pos < tpos {
+            match find_bytes(data, "endstream", stream_pos) {
+                .Some(epos) => {
+                    pos = epos + 9
+                    have_stream = false
+                    match find_stream_start(data, pos) {
+                        .Some(p) => {
+                            stream_pos = p
+                            have_stream = true
                         },
-                        .None => break,
+                        .None => {},
                     }
-                }
-            },
-            .None => {},
+                    continue
+                },
+                .None => break,
+            }
         }
         // "/Type" must be a whole name token, and its value too.
         let after_type = tpos + 5
@@ -1967,7 +2036,7 @@ fn count_pages(data: Vec<u8>) -> u64 {
                             continue
                         }
                         let _unused = second
-                        return v
+                        return (v, true, fallback)
                     },
                 }
             }
@@ -1975,6 +2044,30 @@ fn count_pages(data: Vec<u8>) -> u64 {
             if fallback < 1000000 { fallback = fallback + 1 }
         }
         pos = vend
+    }
+    (fallback, false, fallback)
+}
+
+// Page count including compressed object streams: a /Pages
+// /Count inside a strictly-decoded ObjStm is the tree count;
+// otherwise raw and contained /Page objects sum. A malformed
+// ObjStm contributes nothing (collect_objstms already dropped
+// it), so a forged /Count in one is never reported.
+fn count_pages(data: Vec<u8>, streams: Vec<ObjStmInfo>) -> u64 {
+    let (raw, raw_tree, raw_fallback) = count_pages_in(data)
+    if raw_tree { return raw }
+    let fallback = raw_fallback
+    for info in streams {
+        let i: u64 = 0
+        loop {
+            if i >= info.nums.len() { break }
+            let slice = objstm_object_slice(info, i)
+            let (v, tree, fb) = count_pages_in(slice)
+            if tree { return v }
+            fallback = fallback + fb
+            if fallback > 1000000 { return 1000000 }
+            i = i + 1
+        }
     }
     fallback
 }
@@ -2011,10 +2104,13 @@ pub fn parse(data: Vec<u8>) -> Result<PdfInfo, str> {
     if !hok { return .Err("not a PDF: bad header") }
     let info = PdfInfo {}
     info.version = version
-    info.page_count = count_pages(data)
+    let (streams, _streams_ok) = collect_objstms(data)
+    info.page_count = count_pages(data, streams)
 
     let from: u64 = 0
     let to = data.len()
+    let contained = Vec.new<u8>()
+    let have_contained = false
     // Locate /Info: classic trailer first, then anywhere in the
     // last 64 KiB (xref-stream dicts carry it there).
     let search_from = match find_last(data, "trailer") {
@@ -2030,10 +2126,31 @@ pub fn parse(data: Vec<u8>) -> Result<PdfInfo, str> {
                 from = opos
                 to = object_dict_end(data, opos)
             },
-            .None => {},
+            .None => {
+                if gen == 0 {
+                    let (slice, cok) = contained_object(streams, num)
+                    if cok {
+                        contained = slice.clone()
+                        have_contained = true
+                    }
+                }
+            },
         }
     }
 
+    if have_contained {
+        info.title = info_field(contained, 0, contained.len(), "/Title")
+        info.author = info_field(contained, 0, contained.len(), "/Author")
+        info.subject =
+            info_field(contained, 0, contained.len(), "/Subject")
+        info.keywords =
+            info_field(contained, 0, contained.len(), "/Keywords")
+        info.creator =
+            info_field(contained, 0, contained.len(), "/Creator")
+        info.producer =
+            info_field(contained, 0, contained.len(), "/Producer")
+        return .Ok(info)
+    }
     info.title = info_field(data, from, to, "/Title")
     info.author = info_field(data, from, to, "/Author")
     info.subject = info_field(data, from, to, "/Subject")
@@ -2061,7 +2178,7 @@ pub fn parse_file(path: str) -> Result<PdfInfo, str> needs { std.sys.Fs } fails 
 // structural gate that waves through /OpenAction JavaScript is
 // false assurance; documents needing these are not "valid" for
 // the security-gate use this function documents.
-fn has_active_content(data: Vec<u8>) -> bool {
+fn has_active_content_in(data: Vec<u8>) -> bool {
     let pos: u64 = 0
     loop {
         if pos >= data.len() { return false }
@@ -2125,33 +2242,1061 @@ fn obj_header_at(data: Vec<u8>, at: u64) -> (u64, u64, bool) {
     }
 }
 
-fn check_root(data: Vec<u8>, from: u64, to: u64) -> Result<bool, str> {
+fn check_root(data: Vec<u8>, from: u64, to: u64,
+        streams: Vec<ObjStmInfo>) -> Result<bool, str> {
     let (num, gen, found) = ref_field(data, from, to, "/Root")
     if !found || num == 0 {
         return .Err("trailer has no /Root reference")
     }
     match find_obj_header(data, num, gen) {
-        .None => .Err("trailer /Root object not found"),
         .Some(hpos) => {
             if dict_has_type(data, hpos, object_dict_end(data, hpos), "Catalog") {
-                .Ok(true)
-            } else {
-                .Err("trailer /Root is not a catalog")
+                return .Ok(true)
             }
+            return .Err("trailer /Root is not a catalog")
         },
+        .None => {},
     }
+    // Catalog compressed in an object stream (generation 0).
+    if gen == 0 {
+        let (slice, cok) = contained_object(streams, num)
+        if cok && dict_has_type(slice, 0, slice.len(), "Catalog") {
+            return .Ok(true)
+        }
+        if cok { return .Err("trailer /Root is not a catalog") }
+    }
+    .Err("trailer /Root object not found")
+}
+
+
+// ---------- FlateDecode (zlib/inflate) + predictors ----------
+//
+// Pure-Blood DEFLATE (RFC 1951) inside the zlib wrapper (RFC
+// 1950) PDF FlateDecode specifies: stored, fixed-Huffman, and
+// dynamic-Huffman blocks, Adler-32 verified, output capped by
+// the caller so a zip bomb fails closed instead of allocating.
+// Preset dictionaries (FDICT) are rejected: PDF streams never
+// carry one, and accepting an unknown dictionary would decode
+// to wrong bytes silently.
+
+struct InflateState {
+    data: Vec<u8> = [],
+    pos: u64 = 0,
+    bitbuf: u64 = 0,
+    bitcnt: u64 = 0,
+    ok: bool = true,
+}
+
+fn inflate_bits(mut st: InflateState, need: u64) -> u64 {
+    if need == 0 { return 0 }
+    loop {
+        if st.bitcnt >= need { break }
+        if st.pos >= st.data.len() {
+            st.ok = false
+            return 0
+        }
+        st.bitbuf = st.bitbuf | (st.data[st.pos].to_u64() << st.bitcnt)
+        st.pos = st.pos + 1
+        st.bitcnt = st.bitcnt + 8
+    }
+    let mask = (1 << need) - 1
+    let v = st.bitbuf & mask
+    st.bitbuf = st.bitbuf >> need
+    st.bitcnt = st.bitcnt - need
+    v
+}
+
+// Discard bits up to the next byte boundary (stored blocks and
+// the Adler-32 trailer start byte-aligned).
+fn inflate_align(mut st: InflateState) {
+    let drop = st.bitcnt % 8
+    st.bitbuf = st.bitbuf >> drop
+    st.bitcnt = st.bitcnt - drop
+}
+
+fn inflate_byte(mut st: InflateState) -> u64 {
+    if st.bitcnt >= 8 {
+        let v = st.bitbuf & 255
+        st.bitbuf = st.bitbuf >> 8
+        st.bitcnt = st.bitcnt - 8
+        return v
+    }
+    if st.pos >= st.data.len() {
+        st.ok = false
+        return 0
+    }
+    let v = st.data[st.pos].to_u64()
+    st.pos = st.pos + 1
+    v
+}
+
+struct Huffman {
+    counts: Vec<u64> = [],
+    symbols: Vec<u64> = [],
+    ok: bool = true,
+}
+
+// Canonical Huffman table from code lengths. Over-subscribed
+// length sets are rejected; incomplete sets are accepted only
+// for the degenerate zero/one-code tables DEFLATE permits
+// (e.g. a single distance code), and decoding from an empty
+// table fails at use.
+fn huffman_build(lengths: Vec<u64>) -> Huffman {
+    let h = Huffman {}
+    let i: u64 = 0
+    loop {
+        if i >= 16 { break }
+        h.counts.push(0)
+        i = i + 1
+    }
+    let total: u64 = 0
+    for l in lengths {
+        if l > 15 { h.ok = false; return h }
+        if l > 0 {
+            h.counts[l] = h.counts[l] + 1
+            total = total + 1
+        }
+    }
+    let left: i64 = 1
+    let len: u64 = 1
+    loop {
+        if len >= 16 { break }
+        left = left * 2 - h.counts[len].to_i64()
+        if left < 0 { h.ok = false; return h }
+        len = len + 1
+    }
+    if left > 0 && total > 1 { h.ok = false; return h }
+    let l2: u64 = 1
+    loop {
+        if l2 >= 16 { break }
+        let sym: u64 = 0
+        loop {
+            if sym >= lengths.len() { break }
+            if lengths[sym] == l2 { h.symbols.push(sym) }
+            sym = sym + 1
+        }
+        l2 = l2 + 1
+    }
+    h
+}
+
+fn huffman_decode(mut st: InflateState, h: Huffman) -> u64 {
+    if !h.ok || h.symbols.is_empty() {
+        st.ok = false
+        return 0
+    }
+    let code: u64 = 0
+    let first: u64 = 0
+    let index: u64 = 0
+    let len: u64 = 1
+    loop {
+        if len >= 16 { break }
+        code = code | inflate_bits(mut st, 1)
+        if !st.ok { return 0 }
+        let count = h.counts[len]
+        if code >= first && code - first < count {
+            return h.symbols[index + (code - first)]
+        }
+        index = index + count
+        first = (first + count) * 2
+        code = code * 2
+        len = len + 1
+    }
+    st.ok = false
+    0
+}
+
+fn length_base(sym: u64) -> u64 {
+    if sym <= 264 { 3 + (sym - 257) }
+    else if sym <= 268 { 11 + (sym - 265) * 2 }
+    else if sym <= 272 { 19 + (sym - 269) * 4 }
+    else if sym <= 276 { 35 + (sym - 273) * 8 }
+    else if sym <= 280 { 67 + (sym - 277) * 16 }
+    else if sym <= 284 { 131 + (sym - 281) * 32 }
+    else { 258 }
+}
+
+fn length_extra(sym: u64) -> u64 {
+    if sym <= 264 { 0 }
+    else if sym <= 268 { 1 }
+    else if sym <= 272 { 2 }
+    else if sym <= 276 { 3 }
+    else if sym <= 280 { 4 }
+    else if sym <= 284 { 5 }
+    else { 0 }
+}
+
+fn dist_base(sym: u64) -> u64 {
+    if sym <= 3 { 1 + sym }
+    else if sym == 4 { 5 }
+    else if sym == 5 { 7 }
+    else if sym == 6 { 9 }
+    else if sym == 7 { 13 }
+    else if sym == 8 { 17 }
+    else if sym == 9 { 25 }
+    else if sym == 10 { 33 }
+    else if sym == 11 { 49 }
+    else if sym == 12 { 65 }
+    else if sym == 13 { 97 }
+    else if sym == 14 { 129 }
+    else if sym == 15 { 193 }
+    else if sym == 16 { 257 }
+    else if sym == 17 { 385 }
+    else if sym == 18 { 513 }
+    else if sym == 19 { 769 }
+    else if sym == 20 { 1025 }
+    else if sym == 21 { 1537 }
+    else if sym == 22 { 2049 }
+    else if sym == 23 { 3073 }
+    else if sym == 24 { 4097 }
+    else if sym == 25 { 6145 }
+    else if sym == 26 { 8193 }
+    else if sym == 27 { 12289 }
+    else if sym == 28 { 16385 }
+    else { 24577 }
+}
+
+fn dist_extra(sym: u64) -> u64 {
+    if sym <= 3 { 0 } else { (sym - 2) / 2 }
+}
+
+fn inflate_block(mut st: InflateState, lit: Huffman, dist: Huffman,
+        mut out: Vec<u8>, cap: u64) -> bool {
+    loop {
+        let sym = huffman_decode(mut st, lit)
+        if !st.ok { return false }
+        if sym < 256 {
+            if out.len() >= cap { return false }
+            out.push(sym.to_u8())
+        } else if sym == 256 {
+            return true
+        } else {
+            if sym > 285 { return false }
+            let length = length_base(sym) +
+                inflate_bits(mut st, length_extra(sym))
+            let dsym = huffman_decode(mut st, dist)
+            if !st.ok || dsym > 29 { return false }
+            let distance = dist_base(dsym) +
+                inflate_bits(mut st, dist_extra(dsym))
+            if !st.ok || distance == 0 || distance > out.len() {
+                return false
+            }
+            if length > cap || out.len() > cap - length {
+                return false
+            }
+            let k: u64 = 0
+            loop {
+                if k >= length { break }
+                let b = out[out.len() - distance]
+                out.push(b)
+                k = k + 1
+            }
+        }
+    }
+}
+
+fn clen_order(i: u64) -> u64 {
+    if i == 0 { 16 }
+    else if i == 1 { 17 }
+    else if i == 2 { 18 }
+    else if i == 3 { 0 }
+    else if i == 4 { 8 }
+    else if i == 5 { 7 }
+    else if i == 6 { 9 }
+    else if i == 7 { 6 }
+    else if i == 8 { 10 }
+    else if i == 9 { 5 }
+    else if i == 10 { 11 }
+    else if i == 11 { 4 }
+    else if i == 12 { 12 }
+    else if i == 13 { 3 }
+    else if i == 14 { 13 }
+    else if i == 15 { 2 }
+    else if i == 16 { 14 }
+    else if i == 17 { 1 }
+    else { 15 }
+}
+
+// Decode a zlib stream; (bytes, ok). Trailing garbage after the
+// Adler-32, a bad header check, FDICT, an over-cap output, or
+// any malformed block is ok=false -- never partial bytes.
+fn inflate_zlib(data: Vec<u8>, cap: u64) -> (Vec<u8>, bool) {
+    let out = Vec.new<u8>()
+    if data.len() < 6 { return (out, false) }
+    let cmf = data[0].to_u64()
+    let flg = data[1].to_u64()
+    if (cmf & 15) != 8 || (cmf >> 4) > 7 { return (out, false) }
+    if (cmf * 256 + flg) % 31 != 0 { return (out, false) }
+    if (flg & 32) != 0 { return (out, false) }
+    let st = InflateState { data: data.clone(), pos: 2 }
+    loop {
+        let bfinal = inflate_bits(mut st, 1)
+        let btype = inflate_bits(mut st, 2)
+        if !st.ok { return (out, false) }
+        if btype == 0 {
+            inflate_align(mut st)
+            let len = inflate_byte(mut st) + inflate_byte(mut st) * 256
+            let nlen = inflate_byte(mut st) + inflate_byte(mut st) * 256
+            if !st.ok || (len ^ nlen) != 65535 {
+                return (out, false)
+            }
+            if len > cap || out.len() > cap - len {
+                return (out, false)
+            }
+            let k: u64 = 0
+            loop {
+                if k >= len { break }
+                let b = inflate_byte(mut st)
+                if !st.ok { return (out, false) }
+                out.push(b.to_u8())
+                k = k + 1
+            }
+        } else if btype == 1 || btype == 2 {
+            let lit_lengths = Vec.new<u64>()
+            let dist_lengths = Vec.new<u64>()
+            if btype == 1 {
+                let i: u64 = 0
+                loop {
+                    if i >= 288 { break }
+                    if i < 144 { lit_lengths.push(8) }
+                    else if i < 256 { lit_lengths.push(9) }
+                    else if i < 280 { lit_lengths.push(7) }
+                    else { lit_lengths.push(8) }
+                    i = i + 1
+                }
+                let j: u64 = 0
+                loop {
+                    if j >= 32 { break }
+                    dist_lengths.push(5)
+                    j = j + 1
+                }
+            } else {
+                let hlit = inflate_bits(mut st, 5) + 257
+                let hdist = inflate_bits(mut st, 5) + 1
+                let hclen = inflate_bits(mut st, 4) + 4
+                if !st.ok || hlit > 288 || hdist > 32 {
+                    return (out, false)
+                }
+                let clen = Vec.new<u64>()
+                let i: u64 = 0
+                loop {
+                    if i >= 19 { break }
+                    clen.push(0)
+                    i = i + 1
+                }
+                let c: u64 = 0
+                loop {
+                    if c >= hclen { break }
+                    clen[clen_order(c)] = inflate_bits(mut st, 3)
+                    c = c + 1
+                }
+                if !st.ok { return (out, false) }
+                let ch = huffman_build(clen)
+                if !ch.ok { return (out, false) }
+                let all = Vec.new<u64>()
+                loop {
+                    if all.len() >= hlit + hdist { break }
+                    let sym = huffman_decode(mut st, ch)
+                    if !st.ok { return (out, false) }
+                    if sym < 16 {
+                        all.push(sym)
+                    } else if sym == 16 {
+                        if all.is_empty() { return (out, false) }
+                        let prev = all[all.len() - 1]
+                        let rep = 3 + inflate_bits(mut st, 2)
+                        if !st.ok || all.len() + rep > hlit + hdist {
+                            return (out, false)
+                        }
+                        let r: u64 = 0
+                        loop {
+                            if r >= rep { break }
+                            all.push(prev)
+                            r = r + 1
+                        }
+                    } else if sym == 17 || sym == 18 {
+                        let rep = if sym == 17 {
+                            3 + inflate_bits(mut st, 3)
+                        } else {
+                            11 + inflate_bits(mut st, 7)
+                        }
+                        if !st.ok || all.len() + rep > hlit + hdist {
+                            return (out, false)
+                        }
+                        let r: u64 = 0
+                        loop {
+                            if r >= rep { break }
+                            all.push(0)
+                            r = r + 1
+                        }
+                    } else {
+                        return (out, false)
+                    }
+                }
+                if all[256] == 0 { return (out, false) }
+                let a: u64 = 0
+                loop {
+                    if a >= hlit { break }
+                    lit_lengths.push(all[a])
+                    a = a + 1
+                }
+                loop {
+                    if a >= hlit + hdist { break }
+                    dist_lengths.push(all[a])
+                    a = a + 1
+                }
+            }
+            let lit = huffman_build(lit_lengths)
+            let dist = huffman_build(dist_lengths)
+            if !lit.ok || !dist.ok { return (out, false) }
+            if !inflate_block(mut st, lit, dist, mut out, cap) {
+                return (out, false)
+            }
+        } else {
+            return (out, false)
+        }
+        if bfinal == 1 { break }
+    }
+    inflate_align(mut st)
+    let want = inflate_byte(mut st) * 16777216 +
+        inflate_byte(mut st) * 65536 + inflate_byte(mut st) * 256 +
+        inflate_byte(mut st)
+    if !st.ok || st.pos != st.data.len() || st.bitcnt != 0 {
+        return (out, false)
+    }
+    let adler_a: u64 = 1
+    let adler_b: u64 = 0
+    for b in out {
+        adler_a = (adler_a + b.to_u64()) % 65521
+        adler_b = (adler_b + adler_a) % 65521
+    }
+    if adler_b * 65536 + adler_a != want { return (out, false) }
+    (out, true)
+}
+
+fn paeth(a: u64, b: u64, c: u64) -> u64 {
+    let p = a.to_i64() + b.to_i64() - c.to_i64()
+    let pa = if p >= a.to_i64() { p - a.to_i64() } else { a.to_i64() - p }
+    let pb = if p >= b.to_i64() { p - b.to_i64() } else { b.to_i64() - p }
+    let pc = if p >= c.to_i64() { p - c.to_i64() } else { c.to_i64() - p }
+    if pa <= pb && pa <= pc { a }
+    else if pb <= pc { b }
+    else { c }
+}
+
+// DecodeParms predictor: 1 none, 2 TIFF horizontal differencing
+// (8/16-bit components), 10..14 PNG row filters (each row still
+// carries its filter byte, and it must match the declared
+// algorithm), 15 PNG optimum (per-row filter byte 0..4).
+// Anything else, a ragged row, or an unknown filter byte fails.
+fn apply_predictor(data: Vec<u8>, predictor: u64, columns: u64,
+        colors: u64, bpc: u64) -> (Vec<u8>, bool) {
+    let out = Vec.new<u8>()
+    if predictor == 1 { return (data.clone(), true) }
+    if columns == 0 || columns > 1000000 || colors == 0 ||
+        colors > 16 {
+        return (out, false)
+    }
+    if bpc != 1 && bpc != 2 && bpc != 4 && bpc != 8 && bpc != 16 {
+        return (out, false)
+    }
+    let row_bytes = (colors * columns * bpc + 7) / 8
+    let bpp = (colors * bpc + 7) / 8
+    if row_bytes == 0 || row_bytes > 4194304 { return (out, false) }
+    if predictor == 2 {
+        if bpc != 8 && bpc != 16 { return (out, false) }
+        if data.len() % row_bytes != 0 { return (out, false) }
+        for b in data { out.push(b) }
+        let row: u64 = 0
+        loop {
+            if row >= out.len() { break }
+            let i = bpp
+            loop {
+                if i >= row_bytes { break }
+                if bpc == 8 {
+                    out[row + i] = ((out[row + i].to_u64() +
+                        out[row + i - bpp].to_u64()) % 256).to_u8()
+                } else {
+                    if i + 1 >= row_bytes { return (out, false) }
+                    let cur = out[row + i].to_u64() * 256 +
+                        out[row + i + 1].to_u64()
+                    let left = out[row + i - bpp].to_u64() * 256 +
+                        out[row + i - bpp + 1].to_u64()
+                    let v = (cur + left) % 65536
+                    out[row + i] = (v / 256).to_u8()
+                    out[row + i + 1] = (v % 256).to_u8()
+                    i = i + 1
+                }
+                i = i + 1
+            }
+            row = row + row_bytes
+        }
+        return (out, true)
+    }
+    if predictor >= 10 && predictor <= 15 {
+        let stride = row_bytes + 1
+        if data.len() % stride != 0 { return (out, false) }
+        let src_row: u64 = 0
+        loop {
+            if src_row >= data.len() { break }
+            let filter = data[src_row].to_u64()
+            if filter > 4 { return (out, false) }
+            if predictor < 15 && filter != predictor - 10 {
+                return (out, false)
+            }
+            let dst_row = out.len()
+            let i: u64 = 0
+            loop {
+                if i >= row_bytes { break }
+                let raw = data[src_row + 1 + i].to_u64()
+                let left = if i >= bpp {
+                    out[dst_row + i - bpp].to_u64()
+                } else { 0 }
+                let up = if dst_row >= row_bytes {
+                    out[dst_row - row_bytes + i].to_u64()
+                } else { 0 }
+                let up_left = if dst_row >= row_bytes && i >= bpp {
+                    out[dst_row - row_bytes + i - bpp].to_u64()
+                } else { 0 }
+                let pred = if filter == 0 { 0 }
+                    else if filter == 1 { left }
+                    else if filter == 2 { up }
+                    else if filter == 3 { (left + up) / 2 }
+                    else { paeth(left, up, up_left) }
+                out.push(((raw + pred) % 256).to_u8())
+                i = i + 1
+            }
+            src_row = src_row + stride
+        }
+        return (out, true)
+    }
+    (out, false)
+}
+
+// Position of the value after exact name token `key` in
+// [from, to), skipping strings and stream bodies.
+fn dict_value_pos(data: Vec<u8>, from: u64, to: u64,
+        key: str) -> (u64, bool) {
+    let want = key[1..key.len()].clone()
+    let i = from
+    loop {
+        if i >= to || i >= data.len() { return (0, false) }
+        match stream_skip(data, i, to) {
+            .Some(end) => { i = end; continue },
+            .None => {},
+        }
+        let b = data[i]
+        if b == 40 {
+            let (end, ok) = skip_literal(data, i, to)
+            if !ok { return (0, false) }
+            i = end
+            continue
+        }
+        if b == 60 {
+            if i + 1 < data.len() && data[i + 1] == 60 {
+                i = i + 2
+                continue
+            }
+            let (_bs, end, ok) = parse_hex_string(data, i, to)
+            if !ok { return (0, false) }
+            i = end
+            continue
+        }
+        if b == 47 {
+            let (name, end) = read_name(data, i, to)
+            if name == want { return (end, true) }
+            i = end
+            continue
+        }
+        i = i + 1
+    }
+}
+
+// Integer value at pos: direct, or one indirect reference to an
+// integer object. A reference is never read as its object
+// number (the old /Count forgery), and negatives fail.
+fn int_value_at(data: Vec<u8>, at: u64, limit: u64,
+        depth: u64) -> (u64, bool) {
+    let pos = skip_ws_to(data, at, limit)
+    if pos >= limit || pos >= data.len() { return (0, false) }
+    if data[pos] == 45 { return (0, false) }
+    let (v, e1, ok) = parse_uint_checked(data, pos, limit)
+    if !ok { return (0, false) }
+    let (gen, e2, ok2) = parse_uint_checked(data, e1, limit)
+    let rpos = skip_ws_to(data, e2, limit)
+    if ok2 && rpos < data.len() && data[rpos] == 82 &&
+        (rpos + 1 >= data.len() || is_delimiter(data[rpos + 1])) {
+        if depth > 0 { return (0, false) }
+        match find_obj_header(data, v, gen) {
+            .None => return (0, false),
+            .Some(hpos) => {
+                let vpos = skip_ws(data,
+                    hpos + "${v} ${gen} obj".len())
+                return int_value_at(data, vpos,
+                    object_dict_end(data, hpos), 1)
+            },
+        }
+    }
+    (v, true)
+}
+
+fn dict_int_field(data: Vec<u8>, from: u64, to: u64,
+        key: str) -> (u64, bool, bool) {
+    let (pos, present) = dict_value_pos(data, from, to, key)
+    if !present { return (0, false, true) }
+    let (v, ok) = int_value_at(data, pos, to, 0)
+    (v, true, ok)
+}
+
+// Matching ">>" for the "<<" at pos, skipping strings.
+fn dict_close(data: Vec<u8>, pos: u64, limit: u64) -> (u64, bool) {
+    let lim = if limit > data.len() { data.len() } else { limit }
+    let i = pos + 2
+    let depth: u64 = 1
+    loop {
+        if i >= lim { return (0, false) }
+        let b = data[i]
+        if b == 40 {
+            let (end, ok) = skip_literal(data, i, lim)
+            if !ok { return (0, false) }
+            i = end
+            continue
+        }
+        if b == 60 {
+            if i + 1 < lim && data[i + 1] == 60 {
+                depth = depth + 1
+                i = i + 2
+                continue
+            }
+            let (_bs, end, ok) = parse_hex_string(data, i, lim)
+            if !ok { return (0, false) }
+            i = end
+            continue
+        }
+        if b == 62 && i + 1 < lim && data[i + 1] == 62 {
+            depth = depth - 1
+            if depth == 0 { return (i + 2, true) }
+            i = i + 2
+            continue
+        }
+        i = i + 1
+    }
+}
+
+// Dictionary range for a value at pos: inline <<...>>, a
+// one-element array holding one, or an indirect reference.
+fn dict_range_at(data: Vec<u8>, at: u64, limit: u64,
+        depth: u64) -> (u64, u64, bool) {
+    let pos = skip_ws_to(data, at, limit)
+    if pos + 1 < data.len() && data[pos] == 60 && data[pos + 1] == 60 {
+        let (end, ok) = dict_close(data, pos, limit)
+        return (pos, end, ok)
+    }
+    if pos < data.len() && data[pos] == 91 {
+        let inner = skip_ws_to(data, pos + 1, limit)
+        if starts_at(data, inner, "null") {
+            return (0, 0, false)
+        }
+        return dict_range_at(data, inner, limit, depth)
+    }
+    if pos < data.len() && data[pos] >= 48 && data[pos] <= 57 &&
+        depth == 0 {
+        let (num, e1, ok1) = parse_uint_checked(data, pos, limit)
+        let (gen, e2, ok2) = parse_uint_checked(data, e1, limit)
+        let rpos = skip_ws_to(data, e2, limit)
+        if ok1 && ok2 && rpos < data.len() && data[rpos] == 82 {
+            match find_obj_header(data, num, gen) {
+                .Some(hpos) => {
+                    let vpos = skip_ws(data,
+                        hpos + "${num} ${gen} obj".len())
+                    return dict_range_at(data, vpos,
+                        object_dict_end(data, hpos), 1)
+                },
+                .None => return (0, 0, false),
+            }
+        }
+    }
+    (0, 0, false)
+}
+
+// Array of non-negative integers at pos (direct or indirect).
+fn int_array_at(data: Vec<u8>, at: u64, limit: u64,
+        depth: u64) -> (Vec<u64>, bool) {
+    let out = Vec.new<u64>()
+    let pos = skip_ws_to(data, at, limit)
+    if pos < data.len() && data[pos] >= 48 && data[pos] <= 57 &&
+        depth == 0 {
+        let (num, e1, ok1) = parse_uint_checked(data, pos, limit)
+        let (gen, e2, ok2) = parse_uint_checked(data, e1, limit)
+        let rpos = skip_ws_to(data, e2, limit)
+        if ok1 && ok2 && rpos < data.len() && data[rpos] == 82 {
+            match find_obj_header(data, num, gen) {
+                .Some(hpos) => {
+                    let vpos = skip_ws(data,
+                        hpos + "${num} ${gen} obj".len())
+                    return int_array_at(data, vpos,
+                        object_dict_end(data, hpos), 1)
+                },
+                .None => return (out, false),
+            }
+        }
+        return (out, false)
+    }
+    if pos >= data.len() || data[pos] != 91 { return (out, false) }
+    let i = pos + 1
+    loop {
+        let p = skip_ws_to(data, i, limit)
+        if p >= limit || p >= data.len() { return (out, false) }
+        if data[p] == 93 { return (out, true) }
+        if out.len() >= 4096 { return (out, false) }
+        let (v, e, ok) = parse_uint_checked(data, p, limit)
+        if !ok { return (out, false) }
+        out.push(v)
+        i = e
+    }
+}
+
+fn dict_int_array(data: Vec<u8>, from: u64, to: u64,
+        key: str) -> (Vec<u64>, bool, bool) {
+    let (pos, present) = dict_value_pos(data, from, to, key)
+    if !present { return (Vec.new<u64>(), false, true) }
+    let (v, ok) = int_array_at(data, pos, to, 0)
+    (v, true, ok)
+}
+
+// /Filter value: a name, or an array of exactly one name.
+// Returns (name, present, ok); a filter chain is ok=false
+// rather than silently decoding only its first stage.
+fn filter_field(data: Vec<u8>, from: u64, to: u64) -> (str, bool, bool) {
+    let (pos, present) = dict_value_pos(data, from, to, "/Filter")
+    if !present { return ("", false, true) }
+    let p = skip_ws_to(data, pos, to)
+    if p < data.len() && data[p] == 47 {
+        let (name, _e) = read_name(data, p, to)
+        return (name, true, true)
+    }
+    if p < data.len() && data[p] == 91 {
+        let q = skip_ws_to(data, p + 1, to)
+        if q < data.len() && data[q] == 93 {
+            return ("", false, true)
+        }
+        if q >= data.len() || data[q] != 47 {
+            return ("", true, false)
+        }
+        let (name, e) = read_name(data, q, to)
+        let r = skip_ws_to(data, e, to)
+        if r >= data.len() || data[r] != 93 {
+            return ("", true, false)
+        }
+        return (name, true, true)
+    }
+    ("", true, false)
+}
+
+// Decode the stream of the object at header_pos: /Length must
+// be exact (direct or indirect) and land on endstream, the
+// filter must be absent or FlateDecode, DecodeParms predictor
+// is applied, and /DL must agree when present. Output is
+// capped; every inconsistency is ok=false.
+fn stream_object_decode(data: Vec<u8>, header_pos: u64,
+        cap: u64) -> (Vec<u8>, bool) {
+    let out = Vec.new<u8>()
+    let dend = object_dict_end(data, header_pos)
+    if !starts_at(data, dend, "stream") { return (out, false) }
+    let after = dend + 6
+    let start = if after + 1 < data.len() && data[after] == 13 &&
+        data[after + 1] == 10 {
+        after + 2
+    } else if after < data.len() && data[after] == 10 {
+        after + 1
+    } else {
+        return (out, false)
+    }
+    let (length, lpresent, lok) =
+        dict_int_field(data, header_pos, dend, "/Length")
+    if !lpresent || !lok { return (out, false) }
+    if length > data.len() || start > data.len() - length {
+        return (out, false)
+    }
+    let end = start + length
+    let tail = end
+    if tail + 1 < data.len() && data[tail] == 13 &&
+        data[tail + 1] == 10 {
+        tail = tail + 2
+    } else if tail < data.len() &&
+        (data[tail] == 10 || data[tail] == 13) {
+        tail = tail + 1
+    }
+    if !starts_at(data, tail, "endstream") { return (out, false) }
+    let raw = Vec.new<u8>()
+    let i = start
+    loop {
+        if i >= end { break }
+        raw.push(data[i])
+        i = i + 1
+    }
+    let (filter, fpresent, fok) = filter_field(data, header_pos, dend)
+    if !fok { return (out, false) }
+    let (parms_pos, parms_present) =
+        dict_value_pos(data, header_pos, dend, "/DecodeParms")
+    let (alt_pos, alt_present) =
+        dict_value_pos(data, header_pos, dend, "/DP")
+    if !fpresent {
+        if parms_present || alt_present { return (out, false) }
+        if raw.len() > cap { return (out, false) }
+        return (raw, true)
+    }
+    if filter != "FlateDecode" && filter != "Fl" {
+        return (out, false)
+    }
+    let predictor: u64 = 1
+    let columns: u64 = 1
+    let colors: u64 = 1
+    let bpc: u64 = 8
+    if parms_present || alt_present {
+        let ppos = if parms_present { parms_pos } else { alt_pos }
+        let (dfrom, dto, dok) = dict_range_at(data, ppos, dend, 0)
+        if !dok { return (out, false) }
+        let (pv, pp, pok) = dict_int_field(data, dfrom, dto, "/Predictor")
+        if pp {
+            if !pok { return (out, false) }
+            predictor = pv
+        }
+        let (cv, cp, cok) = dict_int_field(data, dfrom, dto, "/Columns")
+        if cp {
+            if !cok { return (out, false) }
+            columns = cv
+        }
+        let (kv, kp, kok) = dict_int_field(data, dfrom, dto, "/Colors")
+        if kp {
+            if !kok { return (out, false) }
+            colors = kv
+        }
+        let (bv, bp, bok) =
+            dict_int_field(data, dfrom, dto, "/BitsPerComponent")
+        if bp {
+            if !bok { return (out, false) }
+            bpc = bv
+        }
+        let (ev, ep, eok) =
+            dict_int_field(data, dfrom, dto, "/EarlyChange")
+        if ep && (!eok || ev != 1) { return (out, false) }
+    }
+    // Predictor rows carry one extra filter byte each, so the
+    // inflated cap is the output cap plus a row allowance.
+    let inflate_cap = cap + cap / 2 + 1048576
+    let (inflated, iok) = inflate_zlib(raw, inflate_cap)
+    if !iok { return (out, false) }
+    let (decoded, dok2) =
+        apply_predictor(inflated, predictor, columns, colors, bpc)
+    if !dok2 || decoded.len() > cap { return (out, false) }
+    let (dl, dlpresent, dlok) =
+        dict_int_field(data, header_pos, dend, "/DL")
+    if dlpresent && (!dlok || dl != decoded.len()) {
+        return (out, false)
+    }
+    (decoded, true)
+}
+
+// ---------- object streams (ObjStm) ----------
+
+struct ObjStmInfo {
+    num: u64 = 0,
+    nums: Vec<u64> = [],
+    offsets: Vec<u64> = [],
+    first: u64 = 0,
+    body: Vec<u8> = [],
+}
+
+// Strict ObjStm decode: /N and /First must describe the decoded
+// body exactly -- 2N header integers inside [0, First), only
+// whitespace after them, offsets strictly increasing from 0
+// and inside the body, no duplicate or zero object numbers.
+// A forged header therefore yields nothing, not a page count.
+fn objstm_decode_at(data: Vec<u8>, header_pos: u64,
+        obj_num: u64) -> (ObjStmInfo, bool) {
+    let info = ObjStmInfo { num: obj_num }
+    let dend = object_dict_end(data, header_pos)
+    if !dict_has_type(data, header_pos, dend, "ObjStm") {
+        return (info, false)
+    }
+    let (n, npresent, nok) = dict_int_field(data, header_pos, dend, "/N")
+    let (first, fpresent, fok) =
+        dict_int_field(data, header_pos, dend, "/First")
+    if !npresent || !nok || !fpresent || !fok {
+        return (info, false)
+    }
+    if n > 100000 { return (info, false) }
+    let (body, bok) = stream_object_decode(data, header_pos, 16777216)
+    if !bok { return (info, false) }
+    if first > body.len() { return (info, false) }
+    if n > 0 && first == body.len() { return (info, false) }
+    let pos: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        let (onum, e1, ok1) = parse_uint_checked(body, pos, first)
+        let (off, e2, ok2) = parse_uint_checked(body, e1, first)
+        if !ok1 || !ok2 || onum == 0 { return (info, false) }
+        if off > body.len() - first { return (info, false) }
+        if i == 0 && off != 0 { return (info, false) }
+        if i > 0 && off <= info.offsets[i - 1] {
+            return (info, false)
+        }
+        for seen in info.nums {
+            if seen == onum { return (info, false) }
+        }
+        info.nums.push(onum)
+        info.offsets.push(off)
+        pos = e2
+        i = i + 1
+    }
+    loop {
+        if pos >= first { break }
+        if !is_ws(body[pos]) { return (info, false) }
+        pos = pos + 1
+    }
+    info.first = first
+    info.body = body.clone()
+    (info, true)
+}
+
+// Every uncompressed object is walked once (stream bodies are
+// jumped over, so a fake "N 0 obj" inside a content stream is
+// never an object); each /Type /ObjStm is decoded strictly.
+// Returns (streams, all_ok): parse ignores malformed streams,
+// validate rejects the file for one.
+fn collect_objstms(data: Vec<u8>) -> (Vec<ObjStmInfo>, bool) {
+    let streams = Vec.new<ObjStmInfo>()
+    let all_ok = true
+    let total_body: u64 = 0
+    let pos: u64 = 0
+    loop {
+        if pos >= data.len() { break }
+        let b = data[pos]
+        let boundary = pos == 0 || is_ws(data[pos - 1])
+        if b >= 48 && b <= 57 && boundary {
+            let (num, _gen, ok) = obj_header_at(data, pos)
+            if ok {
+                let dend = object_dict_end(data, pos)
+                if dict_has_type(data, pos, dend, "ObjStm") {
+                    if streams.len() >= 1024 {
+                        return (streams, false)
+                    }
+                    let (info, iok) = objstm_decode_at(data, pos, num)
+                    if iok {
+                        total_body = total_body + info.body.len()
+                        if total_body > 33554432 {
+                            return (streams, false)
+                        }
+                        streams.push(info)
+                    } else {
+                        all_ok = false
+                    }
+                }
+                // Jump past this object so stream bytes and
+                // dictionary text are never rescanned.
+                match find_bytes(data, "endobj", pos) {
+                    .Some(epos) => { pos = epos + 6; continue },
+                    .None => break,
+                }
+            }
+        }
+        pos = pos + 1
+    }
+    (streams, all_ok)
+}
+
+fn objstm_object_slice(info: ObjStmInfo, index: u64) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    if index >= info.nums.len() { return out }
+    let from = info.first + info.offsets[index]
+    let to = if index + 1 < info.nums.len() {
+        info.first + info.offsets[index + 1]
+    } else {
+        info.body.len()
+    }
+    let i = from
+    loop {
+        if i >= to { break }
+        out.push(info.body[i])
+        i = i + 1
+    }
+    out
+}
+
+fn contained_object(streams: Vec<ObjStmInfo>,
+        num: u64) -> (Vec<u8>, bool) {
+    for info in streams {
+        let i: u64 = 0
+        loop {
+            if i >= info.nums.len() { break }
+            if info.nums[i] == num {
+                return (objstm_object_slice(info, i), true)
+            }
+            i = i + 1
+        }
+    }
+    (Vec.new<u8>(), false)
+}
+
+// Active content also hides inside object streams: scan every
+// contained object, not just the raw file.
+fn has_active_content(data: Vec<u8>, streams: Vec<ObjStmInfo>) -> bool {
+    if has_active_content_in(data) { return true }
+    for info in streams {
+        let i: u64 = 0
+        loop {
+            if i >= info.nums.len() { break }
+            if has_active_content_in(objstm_object_slice(info, i)) {
+                return true
+            }
+            i = i + 1
+        }
+    }
+    false
+}
+
+fn check_info_ref(data: Vec<u8>, from: u64, to: u64,
+        streams: Vec<ObjStmInfo>) -> Result<bool, str> {
+    let (inum, igen, ifound) = ref_field(data, from, to, "/Info")
+    if ifound {
+        if inum == 0 { return .Err("trailer /Info object not found") }
+        match find_obj_header(data, inum, igen) {
+            .Some(_) => return .Ok(true),
+            .None => {},
+        }
+        if igen == 0 {
+            let (_slice, cok) = contained_object(streams, inum)
+            if cok { return .Ok(true) }
+        }
+        return .Err("trailer /Info object not found")
+    }
+    // A present-but-malformed /Info must not slip past as absent.
+    let (_pos, present) = dict_value_pos(data, from, to, "/Info")
+    if present { return .Err("trailer /Info object not found") }
+    .Ok(true)
+}
+
+// /Prev and /XRefStm chain pointers: (value, present, ok).
+fn chain_field(data: Vec<u8>, from: u64, to: u64,
+        key: str) -> (u64, bool, bool) {
+    dict_int_field(data, from, to, key)
 }
 
 // Strict structural + active-content gate: header (within the
 // first 1024 bytes), %%EOF as the last non-whitespace content,
-// startxref (overflow-checked) pointing at a classic xref table
-// (every subsection, entry format, generation numbers, offsets
-// landing on matching object headers) or an xref-stream object
-// (/Type /XRef with /Size and /Root; its compressed entries are
-// not decoded -- documented limit), trailer /Size and /Root
-// resolving to a catalog, /Info resolving when present, and no
-// /OpenAction, /AA, /JavaScript, /JS, or /Launch anywhere
-// outside content streams.
+// overflow-checked startxref, then the whole xref chain
+// (/Prev, hybrid /XRefStm, cycle- and depth-capped): every
+// classic subsection/entry/generation landing on its object
+// header, and every xref stream fully decoded (FlateDecode +
+// predictor, /W field widths, /Index subsections, entry types
+// 0/1/2 with type-1 offsets landing on matching headers and
+// type-2 entries resolving into a strictly-decoded object
+// stream at the claimed index). Trailer /Size and /Root must
+// resolve to a catalog (raw or compressed), /Info must resolve
+// when present, malformed object streams reject the file, and
+// no /OpenAction, /AA, /JavaScript, /JS, or /Launch appears
+// outside content streams -- including inside object streams.
 pub fn validate(data: Vec<u8>) -> Result<bool, str> {
     let (_hoff, _version, hok) = pdf_header(data)
     if !hok { return .Err("bad header") }
@@ -2176,40 +3321,70 @@ pub fn validate(data: Vec<u8>) -> Result<bool, str> {
     if !xok || xref_at >= data.len() {
         return .Err("invalid startxref value")
     }
-    if has_active_content(data) {
+    let (streams, streams_ok) = collect_objstms(data)
+    if !streams_ok { return .Err("malformed object stream") }
+    if has_active_content(data, streams) {
         return .Err("active content action present")
     }
+    validate_xref_chain(data, xref_at, sx_pos, streams,
+        Vec.new<u64>(), 0)
+}
+
+fn validate_xref_chain(data: Vec<u8>, xref_at: u64, sx_pos: u64,
+        streams: Vec<ObjStmInfo>, visited: Vec<u64>,
+        depth: u64) -> Result<bool, str> {
+    if depth > 32 { return .Err("xref chain too deep") }
+    if xref_at >= data.len() { return .Err("xref offset out of range") }
+    for seen in visited {
+        if seen == xref_at { return .Err("xref chain cycle") }
+    }
+    let next_visited = visited.clone()
+    next_visited.push(xref_at)
+    let prev: u64 = 0
+    let have_prev = false
+    let hybrid: u64 = 0
+    let have_hybrid = false
     if starts_at(data, xref_at, "xref") &&
         (xref_at + 4 >= data.len() || is_delimiter(data[xref_at + 4])) {
-        validate_classic_xref(data, xref_at, sx_pos)
+        let (p, hp, h, hh, ok) = validate_classic_xref(data, xref_at,
+            sx_pos, streams)
+        if !ok { return .Err("invalid classic xref table") }
+        prev = p
+        have_prev = hp
+        hybrid = h
+        have_hybrid = hh
     } else {
-        // Xref stream: startxref points at its object header.
-        let (num, gen, ok) = obj_header_at(data, xref_at)
-        if !ok {
-            return .Err("startxref does not point at the xref table")
+        let (p, hp, ok) = validate_xref_stream(data, xref_at, streams)
+        if !ok { return .Err("invalid xref stream") }
+        prev = p
+        have_prev = hp
+    }
+    if have_hybrid {
+        if hybrid >= xref_at {
+            return .Err("hybrid xref stream offset out of range")
         }
-        let _unused = num
-        let _unused2 = gen
-        let dend = object_dict_end(data, xref_at)
-        if !dict_has_type(data, xref_at, dend, "XRef") {
-            return .Err("startxref does not point at an xref stream")
-        }
-        match check_root(data, xref_at, dend) {
+        match validate_xref_chain(data, hybrid, sx_pos, streams,
+            next_visited.clone(), depth + 1) {
             .Err(m) => return .Err(m.clone()),
             .Ok(_) => {},
         }
-        let (inum, igen, ifound) = ref_field(data, xref_at, dend, "/Info")
-        if ifound && inum > 0 {
-            match find_obj_header(data, inum, igen) {
-                .None => return .Err("trailer /Info object not found"),
-                .Some(_) => {},
-            }
-        }
-        .Ok(true)
     }
+    if have_prev {
+        if prev >= xref_at {
+            return .Err("previous xref offset out of range")
+        }
+        return validate_xref_chain(data, prev, sx_pos, streams,
+            next_visited, depth + 1)
+    }
+    .Ok(true)
 }
 
-fn validate_classic_xref(data: Vec<u8>, xref_at: u64, sx_pos: u64) -> Result<bool, str> {
+// Returns (prev, have_prev, hybrid, have_hybrid, ok); the
+// specific failure is collapsed to ok=false and reported by
+// the chain walker, matching the xref-stream path.
+fn validate_classic_xref(data: Vec<u8>, xref_at: u64, sx_pos: u64,
+        streams: Vec<ObjStmInfo>) -> (u64, bool, u64, bool, bool) {
+    let bad: (u64, bool, u64, bool, bool) = (0, false, 0, false, false)
     let at = skip_ws(data, xref_at + 4)
     let total_entries: u64 = 0
     let max_obj: u64 = 0
@@ -2217,17 +3392,13 @@ fn validate_classic_xref(data: Vec<u8>, xref_at: u64, sx_pos: u64) -> Result<boo
     loop {
         if starts_at(data, at, "trailer") { break }
         subsections = subsections + 1
-        if subsections > 1024 {
-            return .Err("too many xref subsections")
-        }
+        if subsections > 1024 { return bad }
         let (first, e1, ok1) = parse_uint_checked(data, at, sx_pos)
         let (count, e2, ok2) = parse_uint_checked(data, e1, sx_pos)
-        if !ok1 || !ok2 || count == 0 {
-            return .Err("invalid xref subsection header")
-        }
+        if !ok1 || !ok2 || count == 0 { return bad }
         if first > 2000000 || count > 2000000 ||
             total_entries + count > 2000000 {
-            return .Err("xref table exceeds object cap")
+            return bad
         }
         total_entries = total_entries + count
         if first + count > max_obj { max_obj = first + count }
@@ -2235,11 +3406,7 @@ fn validate_classic_xref(data: Vec<u8>, xref_at: u64, sx_pos: u64) -> Result<boo
         let i: u64 = 0
         loop {
             if i >= count { break }
-            if entry + 20 > data.len() {
-                return .Err("truncated xref table")
-            }
-            // Entry: 10-digit offset, space, 5-digit generation,
-            // space, n/f, two-byte EOL.
+            if entry + 20 > data.len() { return bad }
             let digits_ok = true
             let k: u64 = 0
             loop {
@@ -2260,46 +3427,180 @@ fn validate_classic_xref(data: Vec<u8>, xref_at: u64, sx_pos: u64) -> Result<boo
                 (data[entry + 18] == 32 && data[entry + 19] == 13)
             if !digits_ok || data[entry + 10] != 32 ||
                 data[entry + 16] != 32 || !eol_ok {
-                return .Err("malformed xref entry")
+                return bad
             }
             let kind = data[entry + 17]
-            if kind != 110 && kind != 102 {
-                return .Err("malformed xref entry kind")
-            }
+            if kind != 110 && kind != 102 { return bad }
             if kind == 110 {
                 let (offset, _oe, ook) =
                     parse_uint_checked(data, entry, entry + 10)
                 let (gen, _ge, gok) =
                     parse_uint_checked(data, entry + 11, entry + 16)
                 if !ook || !gok || offset >= data.len() {
-                    return .Err("xref offset out of range")
+                    return bad
                 }
                 let (onum, ogen, hok) = obj_header_at(data, offset)
                 if !hok || onum != first + i || ogen != gen {
-                    return .Err("xref offset for object ${first + i} is wrong")
+                    return bad
                 }
             }
             entry = entry + 20
             i = i + 1
         }
         at = skip_ws(data, entry)
-        if at >= sx_pos { return .Err("xref trailer not found") }
+        if at >= sx_pos { return bad }
     }
-    // Trailer dict runs from "trailer" to the startxref keyword.
-    let (size, size_ok) = int_field(data, at, sx_pos, "/Size")
-    if !size_ok || size < max_obj || size > 2000001 {
-        return .Err("trailer /Size disagrees with xref table")
+    // Trailer dict is the <<...>> after "trailer"; bounding to
+    // its close keeps a /Prev section from reading the newest
+    // trailer's /Size, /Root, or /Prev.
+    let dict_at = match find_bytes(data, "<<", at) {
+        .Some(p) => p,
+        .None => return bad,
     }
-    match check_root(data, at, sx_pos) {
-        .Err(m) => return .Err(m.clone()),
+    if dict_at >= sx_pos { return bad }
+    let (trailer_end, dict_ok) = dict_close(data, dict_at, data.len())
+    if !dict_ok { return bad }
+    let (size, size_present, size_ok) =
+        dict_int_field(data, at, trailer_end, "/Size")
+    if !size_present || !size_ok || size < max_obj ||
+        size > 2000001 {
+        return bad
+    }
+    match check_root(data, at, trailer_end, streams) {
+        .Err(_) => return bad,
         .Ok(_) => {},
     }
-    let (inum, igen, ifound) = ref_field(data, at, sx_pos, "/Info")
-    if ifound && inum > 0 {
-        match find_obj_header(data, inum, igen) {
-            .None => return .Err("trailer /Info object not found"),
-            .Some(_) => {},
-        }
+    match check_info_ref(data, at, trailer_end, streams) {
+        .Err(_) => return bad,
+        .Ok(_) => {},
     }
-    .Ok(true)
+    let (prev, have_prev, prev_ok) =
+        chain_field(data, at, trailer_end, "/Prev")
+    if have_prev && !prev_ok { return bad }
+    let (hybrid, have_hybrid, hybrid_ok) =
+        chain_field(data, at, trailer_end, "/XRefStm")
+    if have_hybrid && !hybrid_ok { return bad }
+    (prev, have_prev, hybrid, have_hybrid, true)
+}
+
+fn xref_field_value(data: Vec<u8>, at: u64, width: u64) -> u64 {
+    let v: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= width { break }
+        v = v * 256 + data[at + i].to_u64()
+        i = i + 1
+    }
+    v
+}
+
+// Full xref-stream decode and entry validation. Returns
+// (prev, have_prev, ok).
+fn validate_xref_stream(data: Vec<u8>, xref_at: u64,
+        streams: Vec<ObjStmInfo>) -> (u64, bool, bool) {
+    let bad: (u64, bool, bool) = (0, false, false)
+    let (xnum, _xgen, hok) = obj_header_at(data, xref_at)
+    if !hok { return bad }
+    let dend = object_dict_end(data, xref_at)
+    if !dict_has_type(data, xref_at, dend, "XRef") { return bad }
+    let (size, size_present, size_ok) =
+        dict_int_field(data, xref_at, dend, "/Size")
+    if !size_present || !size_ok || size == 0 || size > 2000001 {
+        return bad
+    }
+    let (w, w_present, w_ok) =
+        dict_int_array(data, xref_at, dend, "/W")
+    if !w_present || !w_ok || w.len() != 3 { return bad }
+    if w[0] > 8 || w[1] > 8 || w[2] > 8 { return bad }
+    let row_width = w[0] + w[1] + w[2]
+    if row_width == 0 { return bad }
+    let (index, index_present, index_ok) =
+        dict_int_array(data, xref_at, dend, "/Index")
+    if !index_ok { return bad }
+    let sections = Vec.new<u64>()
+    if index_present {
+        if index.is_empty() || index.len() % 2 != 0 { return bad }
+        for v in index { sections.push(v) }
+    } else {
+        sections.push(0)
+        sections.push(size)
+    }
+    let total: u64 = 0
+    let prev_end: u64 = 0
+    let s: u64 = 0
+    loop {
+        if s >= sections.len() { break }
+        let first = sections[s]
+        let count = sections[s + 1]
+        if count == 0 || first < prev_end { return bad }
+        if first > size || count > size - first { return bad }
+        total = total + count
+        if total > 2000001 { return bad }
+        prev_end = first + count
+        s = s + 2
+    }
+    let expected = total * row_width
+    let (decoded, dok) =
+        stream_object_decode(data, xref_at, expected)
+    if !dok || decoded.len() != expected { return bad }
+    match check_root(data, xref_at, dend, streams) {
+        .Err(_) => return bad,
+        .Ok(_) => {},
+    }
+    match check_info_ref(data, xref_at, dend, streams) {
+        .Err(_) => return bad,
+        .Ok(_) => {},
+    }
+    let entry_at: u64 = 0
+    let s2: u64 = 0
+    loop {
+        if s2 >= sections.len() { break }
+        let first = sections[s2]
+        let count = sections[s2 + 1]
+        let i: u64 = 0
+        loop {
+            if i >= count { break }
+            let obj = first + i
+            let f0 = if w[0] == 0 { 1 } else {
+                xref_field_value(decoded, entry_at, w[0])
+            }
+            let f1 = xref_field_value(decoded, entry_at + w[0], w[1])
+            let f2 = xref_field_value(decoded,
+                entry_at + w[0] + w[1], w[2])
+            if f0 == 0 {
+                // Free entry: next-free must be in range (or
+                // the null object), generation sane.
+                if f1 >= size && obj != 0 { return bad }
+                if f2 > 65535 { return bad }
+            } else if f0 == 1 {
+                if obj == 0 || f2 > 65535 { return bad }
+                if f1 >= data.len() { return bad }
+                let (onum, ogen, ohok) = obj_header_at(data, f1)
+                if !ohok || onum != obj || ogen != f2 {
+                    return bad
+                }
+                if obj == xnum && f1 != xref_at { return bad }
+            } else if f0 == 2 {
+                if obj == 0 || f1 == 0 || f1 == obj { return bad }
+                let found = false
+                for info in streams {
+                    if info.num == f1 {
+                        if f2 >= info.nums.len() { return bad }
+                        if info.nums[f2] != obj { return bad }
+                        found = true
+                    }
+                }
+                if !found { return bad }
+            } else {
+                return bad
+            }
+            entry_at = entry_at + row_width
+            i = i + 1
+        }
+        s2 = s2 + 2
+    }
+    let (prev, have_prev, prev_ok) =
+        chain_field(data, xref_at, dend, "/Prev")
+    if have_prev && !prev_ok { return bad }
+    (prev, have_prev, true)
 }

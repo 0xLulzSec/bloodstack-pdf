@@ -465,11 +465,15 @@ test "qc pdf-07 validate trailing openaction generation xref stream" {
     for b in data { lead.push(b) }
     let info = match parse(lead) { .Ok(v) => v, .Err(_) => PdfInfo {} }
     assert info.page_count == 2
-    // Xref-stream document validates structurally.
+    // Xref-stream document: entries are decoded and checked
+    // (the old /Length 0 fixture had no /W and no entries and
+    // is now rejected; see the honest-limits test below).
     let head = "%PDF-1.5\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n2 0 obj\n<< /Type /Pages /Kids [] /Count 0 >>\nendobj\n"
-    let xref_obj = "3 0 obj\n<< /Type /XRef /Size 4 /Root 1 0 R /Length 0 >>\nstream\n\nendstream\nendobj\n"
-    let doc = "${head}${xref_obj}startxref\n${head.len()}\n%%EOF\n"
-    assert validate(bytes_of(doc)) is .Ok(true)
+    let doc = bytes_of(head)
+    for b in bytes_of("3 0 obj\n<< /Type /XRef /Size 4 /Root 1 0 R /W [1 2 1] /Filter /FlateDecode /Length 22 >>\nstream\n") { doc.push(b) }
+    for b in hex_bytes("789c636060f8cfc8c0c9c0c86005c4790c000fad01b4") { doc.push(b) }
+    for b in bytes_of("\nendstream\nendobj\nstartxref\n110\n%%EOF\n") { doc.push(b) }
+    assert validate(doc) is .Ok(true)
     // Corrupt second xref subsection entry is caught.
     let bad = data.clone()
     let xhit2 = find_bytes(bad, "xref\n", 0)
@@ -496,3 +500,145 @@ test "qc pdf-08 symbol zapf width and atomic save" {
         assert info.title == "atomic"
     }
 }
+
+fn xref_stream_doc(head: str, dict: str, stream_hex: str) -> Vec<u8> {
+    let doc = bytes_of(head)
+    for b in bytes_of(dict) { doc.push(b) }
+    for b in hex_bytes(stream_hex) { doc.push(b) }
+    for b in bytes_of("\nendstream\nendobj\nstartxref\n110\n%%EOF\n") {
+        doc.push(b)
+    }
+    doc
+}
+
+test "honest xref stream flate predictor w index decode" {
+    // Entries W [1 2 1]: free, then type-1 offsets 9/58/110
+    // landing on objects 1/2/3. FlateDecode zlib stream.
+    let head = "%PDF-1.5\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n2 0 obj\n<< /Type /Pages /Kids [] /Count 0 >>\nendobj\n"
+    let good = xref_stream_doc(head, "3 0 obj\n<< /Type /XRef /Size 4 /Root 1 0 R /W [1 2 1] /Filter /FlateDecode /Length 22 >>\nstream\n",
+        "789c636060f8cfc8c0c9c0c86005c4790c000fad01b4")
+    assert validate(good) is .Ok(true)
+    // Same entries, PNG Paeth predictor (15, Columns = row width).
+    let pred = xref_stream_doc(head, "3 0 obj\n<< /Type /XRef /Size 4 /Root 1 0 R /W [1 2 1] /Filter /FlateDecode /DecodeParms << /Predictor 15 /Columns 4 >> /Length 27 >>\nstream\n",
+        "789c63616060f8cfc2f89f93918581c1f0189030390600256d040b")
+    assert validate(pred) is .Ok(true)
+    // W[0] = 0 means type defaults to 1; /Index subsection.
+    let w0 = xref_stream_doc(head, "3 0 obj\n<< /Type /XRef /Size 4 /Root 1 0 R /W [0 2 1] /Index [1 3] /Filter /FlateDecode /Length 17 >>\nstream\n",
+        "789c63e06460b06260c8630000024f00b2")
+    assert validate(w0) is .Ok(true)
+    // Adversarial: entry offset off by one.
+    let bad_off = xref_stream_doc(head, "3 0 obj\n<< /Type /XRef /Size 4 /Root 1 0 R /W [1 2 1] /Filter /FlateDecode /Length 22 >>\nstream\n",
+        "789c636060f8cfc8c0c5c0c86005c4790c000fb701b5")
+    assert validate(bad_off) is .Err(_)
+    // Adversarial: unknown entry type 3.
+    let bad_type = xref_stream_doc(head, "3 0 obj\n<< /Type /XRef /Size 4 /Root 1 0 R /W [1 2 1] /Filter /FlateDecode /Length 22 >>\nstream\n",
+        "789c636060f8cfccc0c9c0c86005c4790c000fc501b6")
+    assert validate(bad_type) is .Err(_)
+    // Adversarial: overlapping /Index subsections.
+    let overlap = xref_stream_doc(head, "3 0 obj\n<< /Type /XRef /Size 4 /Root 1 0 R /W [1 2 1] /Index [0 2 1 2] /Filter /FlateDecode /Length 22 >>\nstream\n",
+        "789c636060f8cfc8c0c9c0c86005c4790c000fad01b4")
+    assert validate(overlap) is .Err(_)
+    // Adversarial: corrupt Adler-32 (last stream byte flipped).
+    let bad_adler = xref_stream_doc(head, "3 0 obj\n<< /Type /XRef /Size 4 /Root 1 0 R /W [1 2 1] /Filter /FlateDecode /Length 22 >>\nstream\n",
+        "789c636060f8cfc8c0c9c0c86005c4790c000fad01b5")
+    assert validate(bad_adler) is .Err(_)
+    // Adversarial: missing /W is not a structural pass any more.
+    let no_w = xref_stream_doc(head, "3 0 obj\n<< /Type /XRef /Size 4 /Root 1 0 R /Length 0 >>\nstream\n", "")
+    assert validate(no_w) is .Err(_)
+    // Inflate: stored block, dynamic Huffman, output cap.
+    let (stored, sok) = inflate_zlib(
+        hex_bytes("7801011100eeff68656c6c6f2068656c6c6f2068656c6c6f3a2e067d"),
+        1024)
+    assert sok && stored.len() == 17
+    let (dyn, dok) = inflate_zlib(hex_bytes("78da4bcac9cf4f292e494cced62d48495328284a4dc94c2ec92f52a8284a4d53c84fca4a4d2e51282e294a4dcc55481a553baa76542d456a0129314de4"), 4096)
+    assert dok && dyn.len() == 880
+    let (_capped, cok) = inflate_zlib(hex_bytes("78da4bcac9cf4f292e494cced62d48495328284a4dc94c2ec92f52a8284a4d53c84fca4a4d2e51282e294a4dcc55481a553baa76542d456a0129314de4"), 100)
+    assert !cok
+    // Predictor: TIFF differencing and PNG filter mismatch.
+    let (tiff, tok) = apply_predictor(hex_bytes("0a051405"), 2, 2, 1, 8)
+    assert tok && tiff[0] == 10 && tiff[1] == 15
+    let (_png, pok) = apply_predictor(hex_bytes("000a14"), 12, 2, 1, 8)
+    assert !pok
+    let (_png2, pok2) = apply_predictor(hex_bytes("050a14"), 15, 2, 1, 8)
+    assert !pok2
+}
+
+test "honest objstm page tree type2 entries" {
+    // Catalog raw; Pages+3 Page objects compressed in ObjStm 7;
+    // xref stream 8 carries type-2 entries for 2/4/5/6.
+    let cat = "%PDF-1.5\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n"
+    let doc = bytes_of(cat)
+    for b in bytes_of("7 0 obj\n<< /Type /ObjStm /N 4 /First 20 /Filter /FlateDecode /Length 86 >>\nstream\n") { doc.push(b) }
+    for b in hex_bytes("789c335230503051300522050b3305330543430b051b1b05fd90ca825405fd80c4f4d462057defcc9462856813a0d220a03a106906226315f49df34bf34a148c15ececb8507581c8a254a09c11583d15e401ecd52b3b") { doc.push(b) }
+    for b in bytes_of("\nendstream\nendobj\n8 0 obj\n<< /Type /XRef /Size 9 /Root 1 0 R /W [1 2 1] /Filter /FlateDecode /Length 37 >>\nstream\n") { doc.push(b) }
+    for b in hex_bytes("789c636060f8cfc8c0c9c0c4c0ce0002409a11889980989991c18a8191e10b0300283b0264") { doc.push(b) }
+    for b in bytes_of("\nendstream\nendobj\nstartxref\n244\n%%EOF\n") { doc.push(b) }
+    let info = match parse(doc.clone()) { .Ok(v) => v, .Err(_) => PdfInfo {} }
+    assert info.page_count == 3
+    assert validate(doc.clone()) is .Ok(true)
+    // Adversarial: type-2 index points at the wrong contained
+    // object (object 2 claimed at index 1, which holds object 4).
+    let bad = bytes_of(cat)
+    for b in bytes_of("7 0 obj\n<< /Type /ObjStm /N 4 /First 20 /Filter /FlateDecode /Length 86 >>\nstream\n") { bad.push(b) }
+    for b in hex_bytes("789c335230503051300522050b3305330543430b051b1b05fd90ca825405fd80c4f4d462057defcc9462856813a0d220a03a106906226315f49df34bf34a148c15ececb8507581c8a254a09c11583d15e401ecd52b3b") { bad.push(b) }
+    for b in bytes_of("\nendstream\nendobj\n8 0 obj\n<< /Type /XRef /Size 9 /Root 1 0 R /W [1 2 1] /Filter /FlateDecode /Length 37 >>\nstream\n") { bad.push(b) }
+    for b in hex_bytes("789c636060f8cfc8c0c9c0c4c0cec80004201a889980989991c18a8191e10b030028540265") { bad.push(b) }
+    for b in bytes_of("\nendstream\nendobj\nstartxref\n244\n%%EOF\n") { bad.push(b) }
+    assert validate(bad) is .Err(_)
+    // Adversarial: /N forged 4 -> 9 (same length): the ObjStm
+    // header no longer describes the body, so its /Count is
+    // not reported and validate rejects the file.
+    let forged = doc.clone()
+    let hit = find_bytes(forged, "/N 4", 0)
+    let pos = match hit { .Some(p) => p, .None => 0 }
+    forged[pos + 3] = 57
+    let finfo = match parse(forged.clone()) { .Ok(v) => v, .Err(_) => PdfInfo {} }
+    assert finfo.page_count == 0
+    assert validate(forged) is .Err(_)
+}
+
+test "honest objstm root info and active content" {
+    // Catalog, Pages, and Info all compressed in ObjStm 7;
+    // classic xref + trailer Root/Info resolve into it.
+    let head = "%PDF-1.5\n"
+    let objstm = bytes_of("7 0 obj\n<< /Type /ObjStm /N 3 /First 14 /Filter /FlateDecode /Length 99 >>\nstream\n")
+    for b in hex_bytes("789c3354305030523036513056303754b0b151d00fa92c4855d0774e2c49ccc94f57d00f484c4f2d062a31500852b0b3e342a88048e87b67a6142b44c70275e497e6952818c2156596e4a42a6824e7e71614a51617a7a6289480443441f2000efb20c2") { objstm.push(b) }
+    for b in bytes_of("\nendstream\nendobj\n") { objstm.push(b) }
+    let xref_at = head.len() + objstm.len()
+    let xref = "xref\n0 1\n0000000000 65535 f \n7 1\n${pad10(head.len())} 00000 n \ntrailer\n<< /Size 8 /Root 1 0 R /Info 3 0 R >>\nstartxref\n${xref_at}\n%%EOF\n"
+    let doc = bytes_of(head)
+    for b in objstm { doc.push(b) }
+    for b in bytes_of(xref) { doc.push(b) }
+    let info = match parse(doc.clone()) { .Ok(v) => v, .Err(_) => PdfInfo {} }
+    assert info.page_count == 1
+    assert info.title == "compressed title"
+    assert validate(doc) is .Ok(true)
+    // Adversarial: /OpenAction hidden inside an object stream.
+    let ahead = "%PDF-1.5\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n"
+    let astm = bytes_of("7 0 obj\n<< /Type /ObjStm /N 1 /First 4 /Filter /FlateDecode /Length 64 >>\nstream\n")
+    for b in hex_bytes("789c33523050b0b151d00fa92c4855d00f484c4f2d56d0f7ce4c2956888e55d077ce2fcd2b01aad0f72f48cd734c2ec9cccf53b004f28314ececb800f45010a5") { astm.push(b) }
+    for b in bytes_of("\nendstream\nendobj\n") { astm.push(b) }
+    let axref_at = ahead.len() + astm.len()
+    let axref = "xref\n0 2\n0000000000 65535 f \n${pad10(9)} 00000 n \n7 1\n${pad10(ahead.len())} 00000 n \ntrailer\n<< /Size 8 /Root 1 0 R >>\nstartxref\n${axref_at}\n%%EOF\n"
+    let adoc = bytes_of(ahead)
+    for b in astm { adoc.push(b) }
+    for b in bytes_of(axref) { adoc.push(b) }
+    assert validate(adoc) is .Err(_)
+}
+
+test "honest zapf dingbats full encoding" {
+    // One sample per encoding block, incl. high codes that
+    // used to collapse to "?" and a variation selector.
+    assert escape_text_font(.ZapfDingbats, "✓✂☎★❖") == "3\"%Hv"
+    assert escape_text_font(.ZapfDingbats, "❨❴❡❤\u{fe0f}♠①") ==
+        "\\200\\214\\241\\244\\253\\254"
+    assert escape_text_font(.ZapfDingbats, "❶➀➊➔→➾") ==
+        "\\266\\300\\312\\324\\325\\376"
+    assert escape_text_font(.ZapfDingbats, "\u{f8d7}") == "\\200"
+    assert escape_text_font(.ZapfDingbats, "\u{00a0}") == " "
+    // Unassigned slot and non-dingbats stay "?".
+    assert escape_text_font(.ZapfDingbats, "\u{27b0}α") == "??"
+    // ASCII pictographic codes still pass through.
+    assert escape_text_font(.ZapfDingbats, "ab") == "ab"
+}
+
