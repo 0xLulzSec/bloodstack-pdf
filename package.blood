@@ -1,7 +1,7 @@
 /// PDF writer and parser in pure Blood with core fonts, text, vector shapes, JPEG embedding, and metadata.
 Package {
     name: "bloodstack_pdf"
-    version: "0.1.0"
+    version: "0.1.1"
     caps: []
     deps: []
 }
