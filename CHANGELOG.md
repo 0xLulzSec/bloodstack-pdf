@@ -5,6 +5,21 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
 
 ## [Unreleased]
 
+- Honest limits eliminated: content streams parse into bounded,
+  arity/type-checked operator lists (`parse_content_stream`;
+  operand-stack/operator/string caps, balanced graphics/text/
+  marked-content state, inline images rejected, static errors
+  that never echo input) and page text extracts from a whole
+  PDF (`extract_text`: page-tree Kids order, inherited
+  resources, FlateDecode contents arrays, ToUnicode maps,
+  Symbol/ZapfDingbats/WinAnsi decoding). Core fonts subset at
+  the encoding level (`Page.subset_font`, `subset_font`,
+  `subset_remap_text`): deterministic subset tag, Differences
+  naming exactly the used WinAnsi glyphs, and ToUnicode CMaps,
+  emitted only when eligibility is proven and otherwise falling
+  back to the full core font; no font program exists for the
+  14 core fonts, so none is embedded. 38 tests.
+
 - Honest limits eliminated: xref streams are fully decoded
   (pure-Blood FlateDecode inflate -- stored/fixed/dynamic
   Huffman, Adler-32, output caps -- plus TIFF/PNG DecodeParms
@@ -29,6 +44,12 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
   /Root catalog, trailing-garbage and active-content rejection,
   xref-stream structure); Symbol/ZapfDingbats text encoding;
   atomic `save`; 64 MiB input cap. CI actions pinned by SHA.
+
+## [0.1.1] - 2027-01-01
+
+### Changed
+
+- Workspace toolchain pin moved from Blood 0.0.28 to Blood 0.0.29; package patch version bumped for the 0.0.29 retest. SHA256SUMS regenerated (workflow file excluded; it is landed separately).
 
 ## [0.1.0] - 2026-12-31
 

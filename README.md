@@ -104,6 +104,28 @@ with non-finite (NaN/Inf) or out-of-range geometry are dropped
 instead of emitting invalid operators; page sizes are clamped to
 the PDF user-space limit (14400 pt per side).
 
+### Font subsetting
+
+The 14 core fonts have no font program to embed — viewers supply
+the outlines — so subsetting here is at the encoding level, which
+is the part a file actually declares. Call
+`page.subset_font(font)` before drawing text in that font (it
+returns `false` once text is drawn, rather than subsetting
+incompletely); `Document.to_bytes` then emits a subset-tagged
+base font (`ABCDEF+Helvetica`, tag derived deterministically from
+the glyph set) whose encoding declares exactly the used glyphs —
+a `Differences` array for WinAnsi fonts — plus a `ToUnicode` CMap
+so extraction stays exact, including Symbol/ZapfDingbats.
+Eligibility is proven per font: every page using it must have
+requested subsetting, no page may carry manual `content`, and no
+encoding code may be claimed by two code points; otherwise the
+full core font is emitted instead of a subset that might miss a
+glyph. `subset_font(font, texts)` exposes the same plan directly
+(sorted used codes, compact remapped codes, both ToUnicode CMaps,
+the Differences array) and `subset_remap_text(plan, s)` rewrites
+text into the remapped codes; unrepresentable or conflicting
+glyphs are errors, never a lossy plan.
+
 `text_width(font, size, s)` estimates rendered width in points —
 exact for Courier, a per-character average for the proportional
 families, enough for centering and rough layout.
@@ -196,18 +218,46 @@ type-2 entries must resolve into the claimed object stream at
 the claimed index. The whole `/Prev` chain and hybrid
 `/XRefStm` streams are validated (cycle/depth capped), a
 malformed object stream rejects the file, and active content
-hidden inside an object stream is caught. The parser does not
-extract page text.
+hidden inside an object stream is caught.
+
+### Content streams and text extraction
+
+`parse_content_stream(bytes)` parses a decoded page content
+stream into typed operators (`ContentOp`/`ContentOperand`:
+number, name, string, array, dict, bool, null). It is bounded
+and fail-closed: input/operator/operand-stack/string caps,
+known operators only with checked operand counts and types,
+`q`/`Q`, `BT`/`ET`, marked-content and compatibility balance,
+text operators only inside `BT`/`ET`, malformed numbers,
+strings, arrays and dicts rejected with static errors that
+never echo input. Inline images (`BI`/`ID`/`EI`) are rejected —
+their data has no length and the terminator is ambiguous.
+
+`extract_text(bytes)` extracts page text from a whole PDF: it
+walks the page tree in Kids order (raw or object-stream
+objects, cycle/depth/count capped), inherits `/Resources`,
+decodes each page's `/Contents` (single stream or array,
+FlateDecode with the capped inflate), parses it strictly, and
+decodes shown text through the font's `ToUnicode` map when
+present, else the Symbol/ZapfDingbats/WinAnsi encoding its
+`/BaseFont` declares. `TJ` kerning gaps of -250 or more become
+a space; text-positioning operators and page breaks become
+line breaks. `extract_content_text(bytes)` does the same for
+one bare content stream (WinAnsi assumed). Layout is not
+reconstructed — no column detection or reading-order repair
+beyond page-tree order — and a font with neither `ToUnicode`
+nor a core `/BaseFont` decodes as WinAnsi. Encrypted PDFs
+and content filters other than FlateDecode are rejected.
 
 ## Development
 
 ```bash
 blood check
-blood test    # 33 tests
+blood test    # 38 tests
 cd examples && blood run     # writes sample.pdf (2 pages, shapes + JPEG) and parses it back
 ```
 
-Requires Blood 0.0.28+. Blood is pre-alpha; APIs may change with
+Requires Blood 0.0.29+. Blood is pre-alpha; APIs may change with
 the language.
 
 ## License

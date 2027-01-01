@@ -642,3 +642,266 @@ test "honest zapf dingbats full encoding" {
     assert escape_text_font(.ZapfDingbats, "ab") == "ab"
 }
 
+
+test "honest content stream operator parsing" {
+    let src = "q 1 0 0 1 10 20 cm % comment\nBT /F1 12 Tf 48 790 Td (Hel\\(lo\\)) Tj [(wor) -300 (ld) 40 (!)] TJ <486578> Tj ET /Span << /Lang (en) >> BDC EMC Q"
+    let ops = match parse_content_stream(bytes_of(src)) {
+        .Ok(v) => v,
+        .Err(_) => Vec.new<ContentOp>(),
+    }
+    assert ops.len() == 12
+    assert ops[0].operator == "q" && ops[0].operands.is_empty()
+    assert ops[1].operator == "cm" && ops[1].operands.len() == 6
+    assert ops[1].operands[4].kind == "number"
+    assert ops[1].operands[4].value == "10"
+    assert ops[3].operator == "Tf"
+    assert ops[3].operands[0].kind == "name"
+    assert ops[3].operands[0].value == "F1"
+    assert ops[5].operator == "Tj"
+    assert ops[5].operands[0].kind == "string"
+    assert ops[5].operands[0].value == "48656c286c6f29"
+    assert ops[6].operator == "TJ"
+    assert ops[6].operands[0].kind == "array"
+    assert ops[6].operands[0].items.len() == 5
+    assert ops[6].operands[0].items[1].value == "-300"
+    assert ops[7].operands[0].value == "486578"
+    assert ops[9].operator == "BDC"
+    assert ops[9].operands[1].kind == "dict"
+    assert ops[9].operands[1].items[0].value == "Lang"
+    // Extraction: TJ gap becomes a space, hex string decodes.
+    let text = match extract_content_text(bytes_of(src)) {
+        .Ok(v) => v,
+        .Err(_) => "ERR",
+    }
+    assert text == "Hel(lo)wor ld!Hex"
+    let lines = match extract_content_text(bytes_of(
+            "BT /F1 12 Tf (one) Tj 0 -14 Td (two) Tj T* (three) ' ET")) {
+        .Ok(v) => v,
+        .Err(_) => "ERR",
+    }
+    assert lines == "one\ntwo\nthree"
+    // Empty and comment-only streams parse to no operators.
+    assert parse_content_stream(bytes_of("")) is .Ok(_)
+    assert parse_content_stream(bytes_of("% only a comment\n"))
+        is .Ok(_)
+}
+
+test "honest content stream adversarial rejects" {
+    // Unknown operator, wrong arity, wrong operand types.
+    assert parse_content_stream(bytes_of("1 2 ZZZ")) is .Err(_)
+    assert parse_content_stream(bytes_of("1 2 3 cm")) is .Err(_)
+    assert parse_content_stream(bytes_of("BT (x) 12 Tf ET"))
+        is .Err(_)
+    assert parse_content_stream(bytes_of("BT 12 Tj ET")) is .Err(_)
+    assert parse_content_stream(bytes_of("BT [(x) /Name] TJ ET"))
+        is .Err(_)
+    assert parse_content_stream(bytes_of("/Name Do extra"))
+        is .Err(_)
+    // Leftover operands and unbalanced state.
+    assert parse_content_stream(bytes_of("1 2")) is .Err(_)
+    assert parse_content_stream(bytes_of("q q Q")) is .Err(_)
+    assert parse_content_stream(bytes_of("Q")) is .Err(_)
+    assert parse_content_stream(bytes_of("BT (x) Tj")) is .Err(_)
+    assert parse_content_stream(bytes_of("(x) Tj")) is .Err(_)
+    assert parse_content_stream(bytes_of("EMC")) is .Err(_)
+    assert parse_content_stream(bytes_of("BT BT ET ET")) is .Err(_)
+    // Malformed numbers, strings, arrays, dicts, names.
+    assert parse_content_stream(bytes_of("1e5 0 m")) is .Err(_)
+    assert parse_content_stream(bytes_of("1.2.3 0 m")) is .Err(_)
+    assert parse_content_stream(bytes_of("--1 0 m")) is .Err(_)
+    assert parse_content_stream(bytes_of("BT (unterminated Tj ET"))
+        is .Err(_)
+    assert parse_content_stream(bytes_of("BT <48zz> Tj ET"))
+        is .Err(_)
+    assert parse_content_stream(bytes_of("BT [(x) TJ ET"))
+        is .Err(_)
+    assert parse_content_stream(bytes_of("/Span << 1 2 >> BDC EMC"))
+        is .Err(_)
+    assert parse_content_stream(bytes_of("/Bad#zz Do")) is .Err(_)
+    assert parse_content_stream(bytes_of("BI /W 1 ID x EI"))
+        is .Err(_)
+    // Operand stack cap: 65 numbers before an operator.
+    let many = std.bytes.Bytes.new()
+    let i: u64 = 0
+    loop {
+        if i >= 65 { break }
+        many.push_str("1 ")
+        i = i + 1
+    }
+    many.push_str("cm")
+    assert parse_content_stream(bytes_of(buf_to_str(many)))
+        is .Err(_)
+    // Nesting depth cap inside an array operand.
+    let deep = std.bytes.Bytes.new()
+    deep.push_str("BT ")
+    let j: u64 = 0
+    loop {
+        if j >= 20 { break }
+        deep.push_str("[")
+        j = j + 1
+    }
+    assert parse_content_stream(bytes_of(buf_to_str(deep)))
+        is .Err(_)
+    // Errors never echo input bytes back.
+    let msg = match parse_content_stream(
+            bytes_of("BT (SECRETXYZ) ZZZOP ET")) {
+        .Ok(_) => "OK",
+        .Err(m) => m.clone(),
+    }
+    assert !msg.contains("SECRETXYZ")
+    assert !msg.contains("ZZZOP")
+}
+
+test "honest extract text page tree flate contents" {
+    // Writer round trip, including Symbol/ZapfDingbats pages
+    // decoded through their declared encodings.
+    let doc = Document.new()
+    let p = Page.a4()
+    p.text(48.0, 790.0, .Helvetica, 12.0, black(), "café — done")
+    p.text(48.0, 770.0, .Symbol, 12.0, black(), "αβ")
+    p.text(48.0, 750.0, .ZapfDingbats, 12.0, black(), "✓")
+    doc.add_page(p)
+    let p2 = Page.a4()
+    p2.text(48.0, 790.0, .Courier, 12.0, black(), "page two")
+    doc.add_page(p2)
+    let text = match extract_text(doc.to_bytes()) {
+        .Ok(v) => v,
+        .Err(_) => "ERR",
+    }
+    assert text == "café — done\nαβ\n✓\npage two"
+    // Hand-built file: FlateDecode contents array, resources
+    // inherited from the /Pages node.
+    let flate = hex_bytes("255044462d312e350a312030206f626a0a3c3c202f54797065202f436174616c6f67202f5061676573203220302052203e3e0a656e646f626a0a322030206f626a0a3c3c202f54797065202f5061676573202f4b696473205b33203020525d202f436f756e742031202f5265736f7572636573203c3c202f466f6e74203c3c202f4631203420302052203e3e203e3e203e3e0a656e646f626a0a332030206f626a0a3c3c202f54797065202f50616765202f506172656e74203220302052202f4d65646961426f78205b30203020363132203739325d202f436f6e74656e7473205b35203020522036203020525d203e3e0a656e646f626a0a342030206f626a0a3c3c202f54797065202f466f6e74202f53756274797065202f54617365466f6e74202f48656c766574696361202f456e636f64696e67202f57696e416e7369456e636f64696e67203e3e0a656e646f626a0a352030206f626a0a3c3c202f4c656e677468203334202f46696c746572202f466c6174654465636f6465203e3e0a73747265616d0a789c730a51d0773354303452084953d070cb492c49d55408c952700d0100546806ae0a656e6473747265616d0a656e646f626a0a362030206f626a0a3c3c202f4c656e677468203533202f46696c746572202f466c6174654465636f6465203e3e0a73747265616d0a789c730a51d07733543034520849533050d035345108495188d6482cd254d035363050d0284aacd48c5508f152700d0100e8b20aa40a656e6473747265616d0a656e646f626a0a747261696c65720a3c3c202f526f6f74203120302052203e3e0a2525454f460a")
+    let ftext = match extract_text(flate) {
+        .Ok(v) => v,
+        .Err(_) => "ERR",
+    }
+    assert ftext == "Flate\nar ray"
+    // Adversarial: page-tree cycle, malformed content stream,
+    // missing catalog, missing content object.
+    assert extract_text(bytes_of("%PDF-1.5\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n2 0 obj\n<< /Type /Pages /Kids [2 0 R] /Count 1 >>\nendobj\n%%EOF\n"))
+        is .Err(_)
+    assert extract_text(bytes_of("%PDF-1.5\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n3 0 obj\n<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>\nendobj\n4 0 obj\n<< /Length 13 >>\nstream\nBT (x) ZZZ ET\nendstream\nendobj\n%%EOF\n"))
+        is .Err(_)
+    assert extract_text(bytes_of("%PDF-1.5\n%%EOF\n")) is .Err(_)
+    assert extract_text(bytes_of("hello")) is .Err(_)
+    assert extract_text(bytes_of("%PDF-1.5\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n3 0 obj\n<< /Type /Page /Parent 2 0 R /Contents 9 0 R >>\nendobj\n%%EOF\n"))
+        is .Err(_)
+}
+
+test "honest font subset plan deterministic" {
+    let texts = Vec.new<str>()
+    texts.push("Hello")
+    texts.push("café —")
+    let plan = match subset_font(.Helvetica, texts) {
+        .Ok(v) => v,
+        .Err(_) => FontSubset {},
+    }
+    // Sorted unique codes: space H a c e f l o é —
+    assert plan.codes.len() == 10
+    assert plan.codes[0] == 32 && plan.codes[1] == 72
+    assert plan.codes[9] == 233
+    assert plan.codepoints[9] == 233
+    assert plan.remapped[0] == 32 && plan.remapped[9] == 41
+    assert plan.tag.len() == 6
+    assert plan.base_font.ends_with("+Helvetica")
+    assert plan.differences.contains("/H")
+    assert plan.differences.contains("/eacute")
+    assert plan.differences.contains("/emdash")
+    assert !plan.differences.contains("/Z")
+    assert plan.to_unicode.contains("<48> <0048>")
+    assert plan.to_unicode.contains("<E9> <00E9>")
+    assert plan.to_unicode.contains("beginbfchar")
+    assert plan.to_unicode_remapped.contains("<21> <0048>")
+    // Deterministic: same glyph set, same tag and maps.
+    let again = match subset_font(.Helvetica, texts) {
+        .Ok(v) => v,
+        .Err(_) => FontSubset {},
+    }
+    assert again.tag == plan.tag
+    assert again.to_unicode == plan.to_unicode
+    // Remapped rewrite uses compact codes, rejects outsiders.
+    let remapped = match subset_remap_text(plan, "Hello") {
+        .Ok(v) => v,
+        .Err(_) => "ERR",
+    }
+    assert remapped.len() == 5
+    assert subset_remap_text(plan, "HelloZ") is .Err(_)
+    // Symbol subset: no Differences vocabulary, exact ToUnicode.
+    let sym_texts = Vec.new<str>()
+    sym_texts.push("α")
+    let sym = match subset_font(.Symbol, sym_texts) {
+        .Ok(v) => v,
+        .Err(_) => FontSubset {},
+    }
+    assert sym.codes.len() == 1 && sym.codes[0] == 97
+    assert sym.differences.is_empty()
+    assert sym.to_unicode.contains("<61> <03B1>")
+    // Fail-closed plans: unrepresentable, conflicting, empty,
+    // control characters.
+    let emoji = Vec.new<str>()
+    emoji.push("hi 😀")
+    assert subset_font(.Helvetica, emoji) is .Err(_)
+    let conflict = Vec.new<str>()
+    conflict.push("a")
+    conflict.push("α")
+    assert subset_font(.Symbol, conflict) is .Err(_)
+    assert subset_font(.Helvetica, Vec.new<str>()) is .Err(_)
+    let control = Vec.new<str>()
+    control.push("a\tb")
+    assert subset_font(.Helvetica, control) is .Err(_)
+}
+
+test "honest font subset writer integration" {
+    let doc = Document.new()
+    let p = Page.a4()
+    assert p.subset_font(.Helvetica)
+    p.text(48.0, 790.0, .Helvetica, 12.0, black(), "Hello café")
+    assert p.subset_font(.Symbol)
+    p.text(48.0, 770.0, .Symbol, 12.0, black(), "α")
+    // Too late once text is drawn in the font.
+    p.text(48.0, 750.0, .Courier, 12.0, black(), "plain")
+    assert !p.subset_font(.Courier)
+    doc.add_page(p)
+    let data = doc.to_bytes()
+    let s = as_str(data)
+    let texts = Vec.new<str>()
+    texts.push("Hello café")
+    let plan = match subset_font(.Helvetica, texts) {
+        .Ok(v) => v,
+        .Err(_) => FontSubset {},
+    }
+    assert s.contains("/BaseFont /${plan.base_font}")
+    assert s.contains("/Differences")
+    assert s.contains("/ToUnicode")
+    assert s.contains("beginbfchar")
+    assert s.contains("/BaseFont /Courier")
+    assert validate(data) is .Ok(true)
+    // Extraction resolves the subset fonts through ToUnicode.
+    let text = match extract_text(data) {
+        .Ok(v) => v,
+        .Err(_) => "ERR",
+    }
+    assert text == "Hello café\nα\nplain"
+    // Fail-safe fallback: manual content disables subsetting
+    // rather than emitting an encoding that might miss glyphs.
+    let doc2 = Document.new()
+    let p2 = Page.a4()
+    assert p2.subset_font(.Helvetica)
+    p2.content = "BT /F1 12 Tf (manual) Tj ET"
+    p2.text(48.0, 790.0, .Helvetica, 12.0, black(), "Hello")
+    doc2.add_page(p2)
+    let s2 = as_str(doc2.to_bytes())
+    assert s2.contains("/BaseFont /Helvetica /Encoding /WinAnsiEncoding")
+    assert !s2.contains("/ToUnicode")
+    // Conflicting glyph claims also fall back to the full font.
+    let doc3 = Document.new()
+    let p3 = Page.a4()
+    assert p3.subset_font(.Symbol)
+    p3.text(48.0, 790.0, .Symbol, 12.0, black(), "aα")
+    doc3.add_page(p3)
+    let s3 = as_str(doc3.to_bytes())
+    assert s3.contains("/BaseFont /Symbol")
+    assert !s3.contains("/ToUnicode")
+    assert validate(doc3.to_bytes()) is .Ok(true)
+}

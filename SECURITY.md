@@ -15,8 +15,9 @@ security audit of your own code.
 
 **Do not open a public issue for a security vulnerability.**
 
-Report it privately through GitHub private vulnerability reporting
-for this repository:
+Report it privately by email to <anonymous@rebirth666.com>, or
+through GitHub private vulnerability reporting for this
+repository:
 <https://github.com/0xLulzSec/bloodstack-pdf/security/advisories/new>
 
 A useful report includes:

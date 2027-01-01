@@ -1,7 +1,7 @@
 /// Runnable example for bloodstack_pdf; not part of the library.
 Package {
     name: "bloodstack_pdf_example"
-    version: "0.1.0"
+    version: "0.1.1"
     entry: "bloodstack_pdf.main"
     caps: [.Fs, .Stdio]
     deps: [

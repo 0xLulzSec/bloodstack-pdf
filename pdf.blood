@@ -11,6 +11,12 @@ namespace bloodstack_pdf
 // (title, author, subject, keywords, creator, producer), plus a
 // structural validator that checks the header, EOF marker, startxref
 // pointer, and every xref offset against its object header.
+// Content streams parse into bounded, arity/type-checked operator
+// lists and page text extracts through the page tree (FlateDecode
+// contents, inherited resources, ToUnicode maps). Core fonts can
+// be subset at the encoding level: only used glyphs are declared
+// (Differences + ToUnicode + subset tag); no font program exists
+// for the 14 core fonts, so none is embedded.
 //
 // Coordinates are PDF points (1/72 inch) with the origin at the
 // bottom-left of the page, y growing upward, as in the PDF spec.
@@ -37,6 +43,11 @@ pub const MAX_JPEG_DIMENSION: u64 = 16384
 pub const MAX_JPEG_PIXELS: u64 = 64000000
 pub const MAX_METADATA_BYTES: u64 = 65536
 pub const MAX_TEXT_BYTES: u64 = 1048576
+pub const MAX_CONTENT_STREAM_BYTES: u64 = 16777216
+pub const MAX_CONTENT_OPS: u64 = 100000
+pub const MAX_OPERANDS: u64 = 64
+pub const MAX_OPERAND_BYTES: u64 = 1048576
+pub const MAX_EXTRACTED_TEXT_BYTES: u64 = 16777216
 // PDF user space is at most 14400pt (200in) per side.
 pub const MAX_PAGE_POINTS: f64 = 14400.0
 // Drawing coordinates/sizes beyond this are dropped, not emitted.
@@ -452,6 +463,17 @@ pub struct Page {
     pub content_len: u64 = 0,
     pub fonts_used: Vec<u64> = [],
     pub images: Vec<Image> = [],
+    // Font indices subsetting was requested for (Page.subset_font,
+    // before any text in that font), and per-glyph code points
+    // recorded for those fonts: glyph_cp[font * 256 + code] is
+    // codepoint + 1, 0 = unused, 4294967295 = conflicting
+    // codepoints claimed the same encoding code (subset then
+    // falls back to the full font in to_bytes, never a wrong
+    // ToUnicode map). Length is exactly 14 * 256 once recording
+    // starts; any other length is forged state and also falls
+    // back.
+    pub subset_fonts: Vec<u64> = [],
+    pub glyph_cp: Vec<u64> = [],
 }
 
 fn sane_page_dim(v: f64, fallback: f64) -> f64 {
@@ -484,11 +506,62 @@ fn Page.use_font(mut p: Page, f: Font) {
     if !seen { p.fonts_used.push(idx) }
 }
 
+// Request encoding-level subsetting for a core font on this
+// page. Must be called before any text is drawn in that font
+// (glyphs are recorded as text is drawn); returns false and
+// changes nothing when it is too late, so a subset encoding can
+// never silently miss glyphs already on the page. In
+// Document.to_bytes the subset is emitted only when every page
+// using the font requested it, no page carries manual `content`,
+// and no encoding code was claimed by two code points;
+// otherwise the full core font is emitted (fail-safe).
+pub fn Page.subset_font(mut p: Page, f: Font) -> bool {
+    let idx = font_index(f)
+    for u in p.subset_fonts { if u == idx { return true } }
+    for u in p.fonts_used { if u == idx { return false } }
+    p.subset_fonts.push(idx)
+    true
+}
+
+fn Page.record_glyphs(mut p: Page, f: Font, s: str) {
+    let idx = font_index(f)
+    let wanted = false
+    for u in p.subset_fonts { if u == idx { wanted = true } }
+    if !wanted { return }
+    if p.glyph_cp.is_empty() {
+        let i: u64 = 0
+        loop {
+            if i >= 3584 { break }
+            p.glyph_cp.push(0)
+            i = i + 1
+        }
+    }
+    if p.glyph_cp.len() != 3584 { return }
+    let i: u64 = 0
+    loop {
+        if i >= s.len() || i >= MAX_TEXT_BYTES { break }
+        let (cp, adv) = next_codepoint(s, i)
+        i = i + adv
+        let byte = if idx == 12 { symbol_byte(cp) }
+            else if idx == 13 { zapf_byte(cp) }
+            else { winansi_byte(cp) }
+        if byte == 0 { continue }
+        let slot = idx * 256 + byte
+        let seen = p.glyph_cp[slot]
+        if seen == 0 {
+            p.glyph_cp[slot] = cp + 1
+        } else if seen != cp + 1 {
+            p.glyph_cp[slot] = 4294967295
+        }
+    }
+}
+
 // Draw one line of text with its baseline at (x, y). Calls with
 // non-finite/out-of-range geometry are dropped, never emitted.
 pub fn Page.text(mut p: Page, x: f64, y: f64, f: Font, size: f64, c: Color, s: str) {
     if !coord_ok(x) || !coord_ok(y) || !positive_ok(size) { return }
     let col = sane_color(c)
+    p.record_glyphs(f, s)
     p.use_font(f)
     let fi = font_index(f) + 1
     p.op("BT /F${fi} ${fmt(size)} Tf ${fmt(col.r)} ${fmt(col.g)} ${fmt(col.b)} rg ${fmt(x)} ${fmt(y)} Td (${escape_text_font(f, s)}) Tj ET")
@@ -744,13 +817,89 @@ pub fn Document.to_bytes(d: Document) -> Vec<u8> {
         kept_names.push(names.clone())
     }
 
+    // Subset plans, one per used font that qualifies: every page
+    // using the font requested subsetting before drawing text in
+    // it, no page carries manual content (whose glyphs are not
+    // recorded), recorded glyph state is well-formed, and no
+    // encoding code was claimed by two code points. Anything
+    // else falls back to the full core font -- a subset encoding
+    // that misses a glyph would render wrong, so eligibility is
+    // proven, not assumed.
+    let subset_plans = Vec.new<FontSubset>()
+    let subset_plan_font = Vec.new<u64>()
+    for u in used {
+        let eligible = true
+        let requested = false
+        let table = Vec.new<u64>()
+        let ti: u64 = 0
+        loop {
+            if ti >= 256 { break }
+            table.push(0)
+            ti = ti + 1
+        }
+        for pg in pages {
+            let uses = false
+            for fu in pg.fonts_used { if fu == u { uses = true } }
+            if !uses { continue }
+            let wants = false
+            for su in pg.subset_fonts { if su == u { wants = true } }
+            if wants { requested = true }
+            if !wants || !pg.content.is_empty() ||
+                pg.glyph_cp.len() != 3584 {
+                eligible = false
+                continue
+            }
+            let code: u64 = 0
+            loop {
+                if code >= 256 { break }
+                let seen = pg.glyph_cp[u * 256 + code]
+                if seen == 4294967295 {
+                    eligible = false
+                } else if seen != 0 {
+                    if table[code] != 0 && table[code] != seen {
+                        eligible = false
+                    } else {
+                        table[code] = seen
+                    }
+                }
+                code = code + 1
+            }
+        }
+        if eligible && requested {
+            let codes = Vec.new<u64>()
+            let cps = Vec.new<u64>()
+            let code2: u64 = 0
+            loop {
+                if code2 >= 256 { break }
+                if table[code2] != 0 {
+                    codes.push(code2)
+                    cps.push(table[code2] - 1)
+                }
+                code2 = code2 + 1
+            }
+            if !codes.is_empty() {
+                subset_plans.push(subset_from_pairs(
+                    font_at(u), codes, cps))
+                subset_plan_font.push(u)
+            }
+        }
+    }
+
     // Object layout: 1 catalog, 2 page tree, 3 info, then font
-    // objects, then per page: page, content, image objects.
+    // objects (each subset font followed by its ToUnicode CMap
+    // object), then per page: page, content, image objects.
     let font_obj = Map.new<u64, u64>()
+    let tounicode_obj = Map.new<u64, u64>()
     let next: u64 = 4
     for u in used {
         font_obj.insert(u, next)
         next = next + 1
+        for pf in subset_plan_font {
+            if pf == u {
+                tounicode_obj.insert(u, next)
+                next = next + 1
+            }
+        }
     }
     let page_obj = Vec.new<u64>()
     let content_obj = Vec.new<u64>()
@@ -797,8 +946,38 @@ pub fn Document.to_bytes(d: Document) -> Vec<u8> {
 
     for u in used {
         let obj = font_obj.get(u) ?? 0
-        let enc = if u >= 12 { "" } else { " /Encoding /WinAnsiEncoding" }
-        objects.insert(obj, bytes_of("<< /Type /Font /Subtype /Type1 /BaseFont /${font_name(font_at(u))}${enc} >>"))
+        let plan_at: i64 = -1
+        let pli: u64 = 0
+        loop {
+            if pli >= subset_plan_font.len() { break }
+            if subset_plan_font[pli] == u {
+                plan_at = pli.to_i64()
+            }
+            pli = pli + 1
+        }
+        if plan_at >= 0 {
+            let plan = subset_plans[plan_at.to_u64()].clone()
+            let tu = tounicode_obj.get(u) ?? 0
+            // WinAnsi fonts declare exactly the used glyphs via
+            // Differences; Symbol/ZapfDingbats keep their built-in
+            // encoding (their glyph names are not a standard
+            // Differences vocabulary) and subset through the
+            // tag + ToUnicode map. Content codes are unchanged
+            // either way, so rendering is identical.
+            let enc = if u >= 12 { "".clone() } else {
+                " /Encoding << /Type /Encoding /BaseEncoding /WinAnsiEncoding /Differences ${plan.differences} >>".clone()
+            }
+            objects.insert(obj, bytes_of("<< /Type /Font /Subtype /Type1 /BaseFont /${plan.base_font}${enc} /ToUnicode ${tu} 0 R >>"))
+            let cmap = Vec.new<u8>()
+            push_str(mut cmap,
+                "<< /Length ${plan.to_unicode.len()} >>\nstream\n")
+            push_str(mut cmap, plan.to_unicode)
+            push_str(mut cmap, "endstream")
+            objects.insert(tu, cmap.clone())
+        } else {
+            let enc = if u >= 12 { "" } else { " /Encoding /WinAnsiEncoding" }
+            objects.insert(obj, bytes_of("<< /Type /Font /Subtype /Type1 /BaseFont /${font_name(font_at(u))}${enc} >>"))
+        }
     }
 
     let content_budget: u64 = 268435456
@@ -3603,4 +3782,1785 @@ fn validate_xref_stream(data: Vec<u8>, xref_at: u64,
         chain_field(data, xref_at, dend, "/Prev")
     if have_prev && !prev_ok { return bad }
     (prev, have_prev, true)
+}
+
+// ---------- content-stream parsing ----------
+//
+// Bounded, fail-closed tokenizer/operator parser for PDF content
+// streams (the bytes inside a page /Contents stream, already
+// filter-decoded). Every operand is typed; operators must be
+// known PDF operators with the right operand count and operand
+// types; q/Q, BT/ET, BMC/BDC/EMC and BX/EX must balance;
+// text-showing operators must sit inside BT/ET. Caps: input
+// MAX_CONTENT_STREAM_BYTES, MAX_CONTENT_OPS operators,
+// MAX_OPERANDS operands on the stack, MAX_OPERAND_BYTES per
+// string, name/array/dict size and nesting caps below. Inline
+// images (BI/ID/EI) are rejected: their data has no length and
+// the EI terminator is ambiguous, so accepting them would mean
+// guessing where the image ends. Error messages are static and
+// never echo input bytes.
+
+pub struct ContentOperand {
+    // "number", "name", "string", "array", "dict", "bool", "null"
+    pub kind: str = "",
+    // Canonical text: the number token, the name without its
+    // slash (raw, #xx escapes preserved), lowercase hex for a
+    // string, "[...]" / "<< /k v ... >>" built from items.
+    pub value: str = "",
+    // Decoded bytes for a string operand; empty otherwise.
+    pub bytes: Vec<u8> = [],
+    // Elements for array/dict operands (dict items alternate
+    // name, value); empty otherwise.
+    pub items: Vec<ContentOperand> = [],
+}
+
+pub struct ContentOp {
+    pub operator: str = "",
+    pub operands: Vec<ContentOperand> = [],
+}
+
+fn cs_skip(data: Vec<u8>, at: u64) -> u64 {
+    let i = at
+    loop {
+        if i >= data.len() { return i }
+        let b = data[i]
+        if is_ws(b) {
+            i = i + 1
+            continue
+        }
+        if b == 37 {
+            // Comment to end of line.
+            loop {
+                if i >= data.len() { break }
+                let c = data[i]
+                i = i + 1
+                if c == 10 || c == 13 { break }
+            }
+            continue
+        }
+        return i
+    }
+}
+
+fn cs_hex_of(bs: Vec<u8>) -> str {
+    let digits = "0123456789abcdef"
+    let buf = std.bytes.Bytes.new()
+    for b in bs {
+        buf.push_byte(digits.byte(b.to_u64() / 16))
+        buf.push_byte(digits.byte(b.to_u64() % 16))
+    }
+    buf_to_str(buf)
+}
+
+fn cs_operand_canonical(op: ContentOperand) -> str {
+    if op.kind == "name" { return "/${op.value}" }
+    if op.kind == "string" { return "<${op.value}>" }
+    op.value.clone()
+}
+
+// Literal string with the content-stream cap (parse_literal's
+// metadata cap is far too small for page text).
+fn cs_literal(data: Vec<u8>, at: u64) -> (Vec<u8>, u64, bool) {
+    let out = Vec.new<u8>()
+    let i = at + 1
+    let depth: u64 = 1
+    loop {
+        if i >= data.len() { return (out, i, false) }
+        if out.len() > MAX_OPERAND_BYTES { return (out, i, false) }
+        let b = data[i]
+        if b == 92 {
+            if i + 1 >= data.len() { return (out, i, false) }
+            let e = data[i + 1]
+            if e == 110 { out.push(10); i = i + 2 }
+            else if e == 114 { out.push(13); i = i + 2 }
+            else if e == 116 { out.push(9); i = i + 2 }
+            else if e == 98 { out.push(8); i = i + 2 }
+            else if e == 102 { out.push(12); i = i + 2 }
+            else if e == 40 || e == 41 || e == 92 {
+                out.push(e)
+                i = i + 2
+            } else if e >= 48 && e <= 55 {
+                let v: u64 = (e - 48).to_u64()
+                let adv: u64 = 2
+                let k: u64 = 0
+                loop {
+                    if k >= 2 { break }
+                    if i + adv >= data.len() { break }
+                    let d = data[i + adv]
+                    if d < 48 || d > 55 { break }
+                    v = v * 8 + (d - 48).to_u64()
+                    adv = adv + 1
+                    k = k + 1
+                }
+                out.push((v % 256).to_u8())
+                i = i + adv
+            } else if e == 10 {
+                i = i + 2
+            } else if e == 13 {
+                i = i + 2
+                if i < data.len() && data[i] == 10 { i = i + 1 }
+            } else {
+                out.push(e)
+                i = i + 2
+            }
+            continue
+        }
+        if b == 40 {
+            depth = depth + 1
+            if depth > 64 { return (out, i, false) }
+            out.push(b)
+            i = i + 1
+            continue
+        }
+        if b == 41 {
+            depth = depth - 1
+            i = i + 1
+            if depth == 0 { return (out, i, true) }
+            out.push(b)
+            continue
+        }
+        out.push(b)
+        i = i + 1
+    }
+}
+
+fn cs_hex_string(data: Vec<u8>, at: u64) -> (Vec<u8>, u64, bool) {
+    let out = Vec.new<u8>()
+    let pending: i64 = -1
+    let i = at + 1
+    loop {
+        if i >= data.len() { return (out, i, false) }
+        if out.len() > MAX_OPERAND_BYTES { return (out, i, false) }
+        let b = data[i]
+        i = i + 1
+        if b == 62 {
+            if pending >= 0 { out.push((pending * 16).to_u8()) }
+            return (out, i, true)
+        }
+        if is_ws(b) { continue }
+        let v = hex_val(b)
+        if v < 0 { return (out, i, false) }
+        if pending < 0 {
+            pending = v
+        } else {
+            out.push((pending * 16 + v).to_u8())
+            pending = -1
+        }
+    }
+}
+
+// A bare word token (operator or true/false/null): printable,
+// non-delimiter bytes only, length-capped.
+fn cs_word(data: Vec<u8>, at: u64) -> (str, u64, bool) {
+    let i = at
+    loop {
+        if i >= data.len() { break }
+        let b = data[i]
+        if is_delimiter(b) { break }
+        if b < 33 || b > 126 { return ("", i, false) }
+        i = i + 1
+        if i - at > 64 { return ("", i, false) }
+    }
+    if i == at { return ("", i, false) }
+    (slice_str(data, at, i), i, true)
+}
+
+// PDF number: [+-]? (digits [. digits?]? | . digits). No
+// exponent form exists in PDF; "1e5", "1.2.3", "--1", "." and
+// overlong tokens are rejected, never reinterpreted.
+fn cs_is_number(word: str) -> bool {
+    if word.is_empty() || word.len() > 32 { return false }
+    let i: u64 = 0
+    if word.byte(0) == 43 || word.byte(0) == 45 { i = 1 }
+    if i >= word.len() { return false }
+    let digits: u64 = 0
+    let dots: u64 = 0
+    loop {
+        if i >= word.len() { break }
+        let b = word.byte(i)
+        if b >= 48 && b <= 57 {
+            digits = digits + 1
+        } else if b == 46 {
+            dots = dots + 1
+            if dots > 1 { return false }
+        } else {
+            return false
+        }
+        i = i + 1
+    }
+    digits > 0
+}
+
+fn cs_number_value(word: str) -> f64 {
+    let i: u64 = 0
+    let neg = false
+    if i < word.len() && (word.byte(i) == 43 || word.byte(i) == 45) {
+        neg = word.byte(i) == 45
+        i = i + 1
+    }
+    let v: f64 = 0.0
+    let scale: f64 = 0.0
+    loop {
+        if i >= word.len() { break }
+        let b = word.byte(i)
+        if b == 46 {
+            scale = 0.1
+        } else if scale == 0.0 {
+            v = v * 10.0 + (b - 48).to_f64()
+        } else {
+            v = v + (b - 48).to_f64() * scale
+            scale = scale / 10.0
+        }
+        i = i + 1
+    }
+    if neg { 0.0 - v } else { v }
+}
+
+// One operand at `at` (already whitespace-skipped). Returns
+// (operand, end, ok). Bare words other than true/false/null are
+// not operands; the caller handles operators at top level, and
+// inside arrays/dicts they are an error.
+fn cs_operand(data: Vec<u8>, at: u64,
+        depth: u64) -> (ContentOperand, u64, bool) {
+    let bad = ContentOperand {}
+    if at >= data.len() || depth > 16 { return (bad, at, false) }
+    let b = data[at]
+    if b == 40 {
+        let (bs, end, ok) = cs_literal(data, at)
+        if !ok { return (bad, end, false) }
+        return (ContentOperand {
+            kind: "string",
+            value: cs_hex_of(bs),
+            bytes: bs.clone(),
+        }, end, true)
+    }
+    if b == 60 {
+        if at + 1 < data.len() && data[at + 1] == 60 {
+            // Dict: name/value pairs only.
+            let items = Vec.new<ContentOperand>()
+            let i = cs_skip(data, at + 2)
+            loop {
+                if i + 1 < data.len() && data[i] == 62 &&
+                    data[i + 1] == 62 {
+                    let buf = std.bytes.Bytes.new()
+                    buf.push_str("<<")
+                    let j: u64 = 0
+                    loop {
+                        if j >= items.len() { break }
+                        buf.push_str(
+                            " ${cs_operand_canonical(items[j].clone())}")
+                        j = j + 1
+                    }
+                    buf.push_str(" >>")
+                    return (ContentOperand {
+                        kind: "dict",
+                        value: buf_to_str(buf),
+                        items: items.clone(),
+                    }, i + 2, true)
+                }
+                if i >= data.len() || data[i] != 47 {
+                    return (bad, i, false)
+                }
+                if items.len() >= 2048 { return (bad, i, false) }
+                let (key, e1, ok1) = cs_operand(data, i, depth + 1)
+                if !ok1 { return (bad, e1, false) }
+                let vpos = cs_skip(data, e1)
+                let (val, e2, ok2) = cs_operand(data, vpos, depth + 1)
+                if !ok2 { return (bad, e2, false) }
+                items.push(key)
+                items.push(val)
+                i = cs_skip(data, e2)
+            }
+        }
+        let (bs, end, ok) = cs_hex_string(data, at)
+        if !ok { return (bad, end, false) }
+        return (ContentOperand {
+            kind: "string",
+            value: cs_hex_of(bs),
+            bytes: bs.clone(),
+        }, end, true)
+    }
+    if b == 91 {
+        let items = Vec.new<ContentOperand>()
+        let i = cs_skip(data, at + 1)
+        loop {
+            if i >= data.len() { return (bad, i, false) }
+            if data[i] == 93 {
+                let buf = std.bytes.Bytes.new()
+                buf.push_str("[")
+                let j: u64 = 0
+                loop {
+                    if j >= items.len() { break }
+                    if j > 0 { buf.push_str(" ") }
+                    buf.push_str(
+                        cs_operand_canonical(items[j].clone()))
+                    j = j + 1
+                }
+                buf.push_str("]")
+                return (ContentOperand {
+                    kind: "array",
+                    value: buf_to_str(buf),
+                    items: items.clone(),
+                }, i + 1, true)
+            }
+            if items.len() >= 16384 { return (bad, i, false) }
+            let (item, e, ok) = cs_operand(data, i, depth + 1)
+            if !ok { return (bad, e, false) }
+            items.push(item)
+            i = cs_skip(data, e)
+        }
+    }
+    if b == 47 {
+        // Name: raw token, #xx escapes must be well-formed.
+        let i = at + 1
+        loop {
+            if i >= data.len() { break }
+            let c = data[i]
+            if is_delimiter(c) { break }
+            if c < 33 || c > 126 { return (bad, i, false) }
+            if c == 35 {
+                if i + 2 >= data.len() ||
+                    hex_val(data[i + 1]) < 0 ||
+                    hex_val(data[i + 2]) < 0 {
+                    return (bad, i, false)
+                }
+                i = i + 3
+                continue
+            }
+            i = i + 1
+            if i - at > 129 { return (bad, i, false) }
+        }
+        if i == at + 1 { return (bad, i, false) }
+        return (ContentOperand {
+            kind: "name",
+            value: slice_str(data, at + 1, i),
+        }, i, true)
+    }
+    let (word, end, ok) = cs_word(data, at)
+    if !ok { return (bad, end, false) }
+    if cs_is_number(word) {
+        return (ContentOperand { kind: "number", value: word },
+            end, true)
+    }
+    if word == "true" || word == "false" {
+        return (ContentOperand { kind: "bool", value: word },
+            end, true)
+    }
+    if word == "null" {
+        return (ContentOperand { kind: "null", value: word },
+            end, true)
+    }
+    (bad, end, false)
+}
+
+// Operand count for a known operator; -1 unknown, -2 variable
+// (color operators whose count depends on the color space).
+fn cs_arity(op: str) -> i64 {
+    if op == "q" || op == "Q" || op == "h" || op == "S" ||
+        op == "s" || op == "f" || op == "F" || op == "f*" ||
+        op == "B" || op == "B*" || op == "b" || op == "b*" ||
+        op == "n" || op == "W" || op == "W*" || op == "BT" ||
+        op == "ET" || op == "T*" || op == "EMC" || op == "BX" ||
+        op == "EX" {
+        return 0
+    }
+    if op == "w" || op == "J" || op == "j" || op == "M" ||
+        op == "ri" || op == "i" || op == "gs" || op == "CS" ||
+        op == "cs" || op == "G" || op == "g" || op == "Tc" ||
+        op == "Tw" || op == "Tz" || op == "TL" || op == "Tr" ||
+        op == "Ts" || op == "Tj" || op == "TJ" || op == "'" ||
+        op == "Do" || op == "sh" || op == "MP" || op == "BMC" {
+        return 1
+    }
+    if op == "d" || op == "Tf" || op == "Td" || op == "TD" ||
+        op == "m" || op == "l" || op == "DP" || op == "BDC" ||
+        op == "d0" {
+        return 2
+    }
+    if op == "\"" || op == "RG" || op == "rg" { return 3 }
+    if op == "re" || op == "v" || op == "y" || op == "K" ||
+        op == "k" {
+        return 4
+    }
+    if op == "cm" || op == "c" || op == "Tm" || op == "d1" {
+        return 6
+    }
+    if op == "SC" || op == "SCN" || op == "sc" || op == "scn" {
+        return -2
+    }
+    -1
+}
+
+fn cs_all_numbers(operands: Vec<ContentOperand>) -> bool {
+    for o in operands {
+        if o.kind != "number" { return false }
+    }
+    true
+}
+
+fn cs_validate_op(op: str, operands: Vec<ContentOperand>) -> bool {
+    let arity = cs_arity(op)
+    if arity == -1 { return false }
+    if arity == -2 {
+        if operands.is_empty() || operands.len() > 8 {
+            return false
+        }
+        for o in operands {
+            if o.kind != "number" && o.kind != "name" {
+                return false
+            }
+        }
+        return true
+    }
+    if operands.len() != arity.to_u64() { return false }
+    if op == "Tf" {
+        return operands[0].kind == "name" &&
+            operands[1].kind == "number"
+    }
+    if op == "Tj" || op == "'" {
+        return operands[0].kind == "string"
+    }
+    if op == "\"" {
+        return operands[0].kind == "number" &&
+            operands[1].kind == "number" &&
+            operands[2].kind == "string"
+    }
+    if op == "TJ" {
+        if operands[0].kind != "array" { return false }
+        for item in operands[0].items {
+            if item.kind != "string" && item.kind != "number" {
+                return false
+            }
+        }
+        return true
+    }
+    if op == "Do" || op == "gs" || op == "sh" || op == "ri" ||
+        op == "CS" || op == "cs" || op == "MP" || op == "BMC" {
+        return operands[0].kind == "name"
+    }
+    if op == "DP" || op == "BDC" {
+        return operands[0].kind == "name" &&
+            (operands[1].kind == "dict" ||
+                operands[1].kind == "name")
+    }
+    if op == "d" {
+        return operands[0].kind == "array" &&
+            operands[1].kind == "number"
+    }
+    // Everything else with operands takes numbers only.
+    cs_all_numbers(operands)
+}
+
+// Parse a decoded content stream into checked operators.
+// Malformed input is an error with a static message; nothing
+// from the input is echoed back.
+pub fn parse_content_stream(
+        data: Vec<u8>) -> Result<Vec<ContentOp>, str> {
+    if data.len() > MAX_CONTENT_STREAM_BYTES {
+        return .Err("content stream exceeds size cap")
+    }
+    let ops = Vec.new<ContentOp>()
+    let stack = Vec.new<ContentOperand>()
+    let pos: u64 = 0
+    let q_depth: u64 = 0
+    let marked_depth: u64 = 0
+    let compat_depth: u64 = 0
+    let in_text = false
+    loop {
+        pos = cs_skip(data, pos)
+        if pos >= data.len() { break }
+        let b = data[pos]
+        let is_word_start = (b >= 65 && b <= 90) ||
+            (b >= 97 && b <= 122) || b == 39 || b == 34
+        if is_word_start {
+            let (word, end, ok) = cs_word(data, pos)
+            if !ok { return .Err("invalid content stream") }
+            if word == "true" || word == "false" ||
+                word == "null" {
+                if stack.len() >= MAX_OPERANDS {
+                    return .Err("content operand stack exceeds cap")
+                }
+                let kind = if word == "null" { "null" } else { "bool" }
+                stack.push(ContentOperand {
+                    kind: kind, value: word })
+                pos = end
+                continue
+            }
+            if word == "BI" || word == "ID" || word == "EI" {
+                return .Err("inline images are not supported")
+            }
+            if !cs_validate_op(word, stack) {
+                return .Err("invalid content operator or operands")
+            }
+            if word == "q" { q_depth = q_depth + 1 }
+            if word == "Q" {
+                if q_depth == 0 {
+                    return .Err("unbalanced content stream")
+                }
+                q_depth = q_depth - 1
+            }
+            if word == "BT" {
+                if in_text { return .Err("unbalanced content stream") }
+                in_text = true
+            }
+            if word == "ET" {
+                if !in_text {
+                    return .Err("unbalanced content stream")
+                }
+                in_text = false
+            }
+            if word == "Tj" || word == "TJ" || word == "'" ||
+                word == "\"" || word == "Td" || word == "TD" ||
+                word == "Tm" || word == "T*" {
+                if !in_text {
+                    return .Err("text operator outside BT/ET")
+                }
+            }
+            if word == "BMC" || word == "BDC" {
+                marked_depth = marked_depth + 1
+            }
+            if word == "EMC" {
+                if marked_depth == 0 {
+                    return .Err("unbalanced content stream")
+                }
+                marked_depth = marked_depth - 1
+            }
+            if word == "BX" { compat_depth = compat_depth + 1 }
+            if word == "EX" {
+                if compat_depth == 0 {
+                    return .Err("unbalanced content stream")
+                }
+                compat_depth = compat_depth - 1
+            }
+            if ops.len() >= MAX_CONTENT_OPS {
+                return .Err("content operator count exceeds cap")
+            }
+            ops.push(ContentOp {
+                operator: word, operands: stack.clone() })
+            stack = Vec.new<ContentOperand>()
+            pos = end
+            continue
+        }
+        if stack.len() >= MAX_OPERANDS {
+            return .Err("content operand stack exceeds cap")
+        }
+        let (operand, end, ok) = cs_operand(data, pos, 0)
+        if !ok { return .Err("invalid content stream") }
+        stack.push(operand)
+        pos = end
+    }
+    if !stack.is_empty() || q_depth != 0 || marked_depth != 0 ||
+        compat_depth != 0 || in_text {
+        return .Err("unbalanced content stream")
+    }
+    .Ok(ops)
+}
+
+// ---------- encoding byte -> Unicode (extraction) ----------
+
+fn winansi_codepoint(b: u64) -> u64 {
+    if b >= 32 && b < 127 { return b }
+    if b == 9 || b == 10 || b == 13 { return b }
+    if b >= 160 && b <= 255 { return b }
+    if b == 128 { return 8364 }
+    if b == 130 { return 8218 }
+    if b == 131 { return 402 }
+    if b == 132 { return 8222 }
+    if b == 133 { return 8230 }
+    if b == 134 { return 8224 }
+    if b == 135 { return 8225 }
+    if b == 136 { return 710 }
+    if b == 137 { return 8240 }
+    if b == 138 { return 352 }
+    if b == 139 { return 8249 }
+    if b == 140 { return 338 }
+    if b == 142 { return 381 }
+    if b == 145 { return 8216 }
+    if b == 146 { return 8217 }
+    if b == 147 { return 8220 }
+    if b == 148 { return 8221 }
+    if b == 149 { return 8226 }
+    if b == 150 { return 8211 }
+    if b == 151 { return 8212 }
+    if b == 152 { return 732 }
+    if b == 153 { return 8482 }
+    if b == 154 { return 353 }
+    if b == 155 { return 8250 }
+    if b == 156 { return 339 }
+    if b == 158 { return 382 }
+    if b == 159 { return 376 }
+    65533
+}
+
+// Symbol byte -> Unicode by inverting symbol_byte over the
+// code points it maps (Greek first, so code 97 reads as alpha,
+// not "a"; a ToUnicode map, when present, overrides this).
+fn symbol_codepoint(b: u64) -> u64 {
+    if b == 32 { return 32 }
+    let cp: u64 = 913
+    loop {
+        if cp > 969 { break }
+        if symbol_byte(cp) == b { return cp }
+        cp = cp + 1
+    }
+    cp = 8592
+    loop {
+        if cp > 8901 { break }
+        if symbol_byte(cp) == b { return cp }
+        cp = cp + 1
+    }
+    cp = 9824
+    loop {
+        if cp > 9830 { break }
+        if symbol_byte(cp) == b { return cp }
+        cp = cp + 1
+    }
+    if b >= 33 && b < 127 { return b }
+    65533
+}
+
+// ZapfDingbats byte -> Unicode by inverting zapf_byte over the
+// pictograph blocks (modern code points win over the legacy
+// corporate-use aliases).
+fn zapf_codepoint(b: u64) -> u64 {
+    if b == 32 { return 32 }
+    let cp: u64 = 8592
+    loop {
+        if cp > 10174 { break }
+        if zapf_byte(cp) == b { return cp }
+        cp = cp + 1
+    }
+    cp = 9312
+    loop {
+        if cp > 9321 { break }
+        if zapf_byte(cp) == b { return cp }
+        cp = cp + 1
+    }
+    if zapf_byte(9632) == b { return 9632 }
+    if zapf_byte(9650) == b { return 9650 }
+    if zapf_byte(9660) == b { return 9660 }
+    if zapf_byte(9670) == b { return 9670 }
+    if zapf_byte(9679) == b { return 9679 }
+    if zapf_byte(9733) == b { return 9733 }
+    if zapf_byte(9742) == b { return 9742 }
+    if zapf_byte(9755) == b { return 9755 }
+    if zapf_byte(9758) == b { return 9758 }
+    65533
+}
+
+fn decode_table(mode: u64) -> Vec<u64> {
+    let table = Vec.new<u64>()
+    let b: u64 = 0
+    loop {
+        if b >= 256 { break }
+        table.push(if mode == 1 { symbol_codepoint(b) }
+            else if mode == 2 { zapf_codepoint(b) }
+            else { winansi_codepoint(b) })
+        b = b + 1
+    }
+    table
+}
+
+// ---------- font subsetting (encoding level) ----------
+//
+// The 14 core fonts have no font program to subset or embed:
+// viewers supply the outlines. What can be subset -- and is,
+// here -- is the encoding: a deterministic plan over exactly
+// the used glyphs (sorted original codes, compact remapped
+// codes from 32, a six-letter subset tag derived from the glyph
+// set, a Differences array naming only the used WinAnsi
+// glyphs, and ToUnicode CMaps for both the original and the
+// remapped codes). Page.subset_font + Document.to_bytes emit
+// the plan into the file; subset_font/subset_remap_text expose
+// it directly. A code point the font cannot represent, or two
+// code points claiming one encoding code, is an error -- a
+// subset map that quietly merged glyphs would extract wrong
+// text forever after.
+
+pub struct FontSubset {
+    pub font: Font = .Helvetica,
+    pub tag: str = "",
+    // "TAG+Helvetica" style subset base-font name.
+    pub base_font: str = "",
+    // Used encoding codes, sorted ascending, with the Unicode
+    // code point each one stands for and its compact remapped
+    // code (32, 33, ... in sorted order).
+    pub codes: Vec<u64> = [],
+    pub codepoints: Vec<u64> = [],
+    pub remapped: Vec<u64> = [],
+    // ToUnicode CMap keyed by the original codes (what the
+    // writer embeds; content bytes do not change).
+    pub to_unicode: str = "",
+    // ToUnicode CMap keyed by the remapped codes (for callers
+    // rewriting content with subset_remap_text).
+    pub to_unicode_remapped: str = "",
+    // Encoding Differences array for WinAnsi fonts; empty for
+    // Symbol/ZapfDingbats, whose built-in encodings have no
+    // standard Differences vocabulary.
+    pub differences: str = "",
+}
+
+fn hex2(v: u64) -> str {
+    let digits = "0123456789ABCDEF"
+    let buf = std.bytes.Bytes.new()
+    buf.push_byte(digits.byte((v / 16) % 16))
+    buf.push_byte(digits.byte(v % 16))
+    buf_to_str(buf)
+}
+
+fn hex4(v: u64) -> str {
+    "${hex2(v / 256)}${hex2(v % 256)}"
+}
+
+fn cmap_for(codes: Vec<u64>, cps: Vec<u64>) -> str {
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("/CIDInit /ProcSet findresource begin\n")
+    buf.push_str("12 dict begin\nbegincmap\n")
+    buf.push_str("/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n")
+    buf.push_str("/CMapName /Adobe-Identity-UCS def\n/CMapType 2 def\n")
+    buf.push_str("1 begincodespacerange\n<00> <FF>\nendcodespacerange\n")
+    let i: u64 = 0
+    loop {
+        if i >= codes.len() { break }
+        let chunk = codes.len() - i
+        if chunk > 100 { chunk = 100 }
+        buf.push_str("${chunk} beginbfchar\n")
+        let j: u64 = 0
+        loop {
+            if j >= chunk { break }
+            let cp = cps[i + j]
+            let dst = if cp >= 65536 {
+                let v = cp - 65536
+                "${hex4(55296 + v / 1024)}${hex4(56320 + v % 1024)}"
+            } else {
+                hex4(cp)
+            }
+            buf.push_str("<${hex2(codes[i + j])}> <${dst}>\n")
+            j = j + 1
+        }
+        buf.push_str("endbfchar\n")
+        i = i + chunk
+    }
+    buf.push_str("endcmap\n")
+    buf.push_str("CMapName currentdict /CMap defineresource pop\n")
+    buf.push_str("end\nend\n")
+    buf_to_str(buf)
+}
+
+// WinAnsiEncoding glyph name for a code, "" for unassigned
+// slots (which subset_font rejects before this is consulted).
+fn winansi_glyph_name(code: u64) -> str {
+    let low = "space exclam quotedbl numbersign dollar percent ampersand quotesingle parenleft parenright asterisk plus comma hyphen period slash zero one two three four five six seven eight nine colon semicolon less equal greater question at"
+    if code >= 32 && code <= 64 {
+        let names = low.split(" ")
+        return names[code - 32].clone()
+    }
+    if code >= 65 && code <= 90 {
+        return slice_str(bytes_of(
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZ"), code - 65, code - 64)
+    }
+    let mid = "bracketleft backslash bracketright asciicircum underscore grave"
+    if code >= 91 && code <= 96 {
+        let names = mid.split(" ")
+        return names[code - 91].clone()
+    }
+    if code >= 97 && code <= 122 {
+        return slice_str(bytes_of(
+            "abcdefghijklmnopqrstuvwxyz"), code - 97, code - 96)
+    }
+    let tail = "braceleft bar braceright asciitilde"
+    if code >= 123 && code <= 126 {
+        let names = tail.split(" ")
+        return names[code - 123].clone()
+    }
+    if code == 128 { return "Euro" }
+    if code == 130 { return "quotesinglbase" }
+    if code == 131 { return "florin" }
+    if code == 132 { return "quotedblbase" }
+    if code == 133 { return "ellipsis" }
+    if code == 134 { return "dagger" }
+    if code == 135 { return "daggerdbl" }
+    if code == 136 { return "circumflex" }
+    if code == 137 { return "perthousand" }
+    if code == 138 { return "Scaron" }
+    if code == 139 { return "guilsinglleft" }
+    if code == 140 { return "OE" }
+    if code == 142 { return "Zcaron" }
+    if code == 145 { return "quoteleft" }
+    if code == 146 { return "quoteright" }
+    if code == 147 { return "quotedblleft" }
+    if code == 148 { return "quotedblright" }
+    if code == 149 { return "bullet" }
+    if code == 150 { return "endash" }
+    if code == 151 { return "emdash" }
+    if code == 152 { return "tilde" }
+    if code == 153 { return "trademark" }
+    if code == 154 { return "scaron" }
+    if code == 155 { return "guilsinglright" }
+    if code == 156 { return "oe" }
+    if code == 158 { return "zcaron" }
+    if code == 159 { return "Ydieresis" }
+    let high = "nbspace exclamdown cent sterling currency yen brokenbar section dieresis copyright ordfeminine guillemotleft logicalnot hyphen registered macron degree plusminus twosuperior threesuperior acute mu paragraph periodcentered cedilla onesuperior ordmasculine guillemotright onequarter onehalf threequarters questiondown Agrave Aacute Acircumflex Atilde Adieresis Aring AE Ccedilla Egrave Eacute Ecircumflex Edieresis Igrave Iacute Icircumflex Idieresis Eth Ntilde Ograve Oacute Ocircumflex Otilde Odieresis multiply Oslash Ugrave Uacute Ucircumflex Udieresis Yacute Thorn germandbls agrave aacute acircumflex atilde adieresis aring ae ccedilla egrave eacute ecircumflex edieresis igrave iacute icircumflex idieresis eth ntilde ograve oacute ocircumflex otilde odieresis divide oslash ugrave uacute ucircumflex udieresis yacute thorn ydieresis"
+    if code >= 160 && code <= 255 {
+        let names = high.split(" ")
+        return names[code - 160].clone()
+    }
+    ""
+}
+
+fn differences_for(codes: Vec<u64>) -> str {
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("[")
+    let prev: i64 = -2
+    for code in codes {
+        if code.to_i64() != prev + 1 {
+            buf.push_str(" ${code}")
+        }
+        buf.push_str(" /${winansi_glyph_name(code)}")
+        prev = code.to_i64()
+    }
+    buf.push_str(" ]")
+    buf_to_str(buf)
+}
+
+// Build a plan from validated, sorted (code, codepoint) pairs.
+fn subset_from_pairs(f: Font, codes: Vec<u64>,
+        cps: Vec<u64>) -> FontSubset {
+    let remapped = Vec.new<u64>()
+    let i: u64 = 0
+    loop {
+        if i >= codes.len() { break }
+        remapped.push(32 + i)
+        i = i + 1
+    }
+    // Deterministic six-letter tag: FNV-1a over the font name
+    // and every (code, codepoint) pair, folded to A-Z. Same
+    // glyph set, same tag, on every run and machine.
+    // 32-bit FNV-1a with explicit wraparound: Blood arithmetic
+    // traps on overflow, so the state is masked every step.
+    let hash: u64 = 2166136261
+    let name = font_name(f)
+    let ni: u64 = 0
+    loop {
+        if ni >= name.len() { break }
+        hash = ((hash ^ name.byte(ni).to_u64()) * 16777619)
+            % 4294967296
+        ni = ni + 1
+    }
+    let j: u64 = 0
+    loop {
+        if j >= codes.len() { break }
+        hash = ((hash ^ codes[j]) * 16777619) % 4294967296
+        hash = ((hash ^ (cps[j] % 256)) * 16777619) % 4294967296
+        hash = ((hash ^ (cps[j] / 256)) * 16777619) % 4294967296
+        j = j + 1
+    }
+    let tag_buf = std.bytes.Bytes.new()
+    let divisor: u64 = 1
+    let k: u64 = 0
+    loop {
+        if k >= 6 { break }
+        tag_buf.push_byte((65 + (hash / divisor) % 26).to_u8())
+        divisor = divisor * 26
+        k = k + 1
+    }
+    let tag = buf_to_str(tag_buf)
+    let idx = font_index(f)
+    FontSubset {
+        font: font_at(font_index(f)),
+        tag: tag.clone(),
+        base_font: "${tag}+${name}",
+        codes: codes.clone(),
+        codepoints: cps.clone(),
+        remapped: remapped.clone(),
+        to_unicode: cmap_for(codes, cps),
+        to_unicode_remapped: cmap_for(remapped, cps),
+        differences: if idx >= 12 { "".clone() }
+            else { differences_for(codes) },
+    }
+}
+
+// Plan a subset of a core font covering exactly the glyphs in
+// `texts`. Errors (never a lossy plan) on: no glyphs, input
+// over caps, a control or unrepresentable code point, or two
+// code points claiming one encoding code.
+pub fn subset_font(f: Font,
+        texts: Vec<str>) -> Result<FontSubset, str> {
+    if texts.len() > 1024 {
+        return .Err("subset input exceeds cap")
+    }
+    let idx = font_index(f)
+    let table = Vec.new<u64>()
+    let ti: u64 = 0
+    loop {
+        if ti >= 256 { break }
+        table.push(0)
+        ti = ti + 1
+    }
+    let total: u64 = 0
+    for s in texts {
+        total = total + s.len()
+        if total > MAX_TEXT_BYTES {
+            return .Err("subset input exceeds cap")
+        }
+        let i: u64 = 0
+        loop {
+            if i >= s.len() { break }
+            let (cp, adv) = next_codepoint(s, i)
+            i = i + adv
+            if cp == 65038 || cp == 65039 {
+                if idx == 13 { continue }
+                return .Err("code point not in font encoding")
+            }
+            if cp < 32 || cp == 127 {
+                return .Err("code point not in font encoding")
+            }
+            let byte = if idx == 12 { symbol_byte(cp) }
+                else if idx == 13 { zapf_byte(cp) }
+                else { winansi_byte(cp) }
+            if byte == 63 && cp != 63 {
+                return .Err("code point not in font encoding")
+            }
+            if byte < 32 || byte == 127 {
+                return .Err("code point not in font encoding")
+            }
+            if idx < 12 && winansi_glyph_name(byte).is_empty() {
+                return .Err("code point not in font encoding")
+            }
+            if table[byte] != 0 && table[byte] != cp + 1 {
+                return .Err("glyph code claimed by two code points")
+            }
+            table[byte] = cp + 1
+        }
+    }
+    let codes = Vec.new<u64>()
+    let cps = Vec.new<u64>()
+    let code: u64 = 0
+    loop {
+        if code >= 256 { break }
+        if table[code] != 0 {
+            codes.push(code)
+            cps.push(table[code] - 1)
+        }
+        code = code + 1
+    }
+    if codes.is_empty() { return .Err("subset has no glyphs") }
+    if codes.len() > 224 { return .Err("subset exceeds glyph cap") }
+    .Ok(subset_from_pairs(f, codes, cps))
+}
+
+// Rewrite text as an escaped literal-string body using the
+// plan's compact remapped codes. A glyph outside the plan is
+// an error, never a silent "?".
+pub fn subset_remap_text(sub: FontSubset,
+        s: str) -> Result<str, str> {
+    if s.len() > MAX_TEXT_BYTES {
+        return .Err("subset input exceeds cap")
+    }
+    let table = Vec.new<i64>()
+    let ti: u64 = 0
+    loop {
+        if ti >= 256 { break }
+        table.push(-1)
+        ti = ti + 1
+    }
+    let j: u64 = 0
+    loop {
+        if j >= sub.codes.len() || j >= sub.remapped.len() { break }
+        if sub.codes[j] < 256 {
+            table[sub.codes[j]] = sub.remapped[j].to_i64()
+        }
+        j = j + 1
+    }
+    let idx = font_index(sub.font)
+    let buf = std.bytes.Bytes.new()
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let (cp, adv) = next_codepoint(s, i)
+        i = i + adv
+        if (cp == 65038 || cp == 65039) && idx == 13 { continue }
+        let byte = if idx == 12 { symbol_byte(cp) }
+            else if idx == 13 { zapf_byte(cp) }
+            else { winansi_byte(cp) }
+        if byte == 0 { continue }
+        if byte >= 256 || table[byte] < 0 {
+            return .Err("glyph not in subset")
+        }
+        // The recorded code point must match: a different code
+        // point landing on the same code is not this glyph.
+        let k: u64 = 0
+        let match_cp = false
+        loop {
+            if k >= sub.codes.len() { break }
+            if sub.codes[k] == byte && k < sub.codepoints.len() &&
+                sub.codepoints[k] == cp {
+                match_cp = true
+            }
+            k = k + 1
+        }
+        if !match_cp { return .Err("glyph not in subset") }
+        push_escaped_byte(mut buf, table[byte].to_u64())
+    }
+    .Ok(buf_to_str(buf))
+}
+
+// ---------- text extraction ----------
+//
+// extract_content_text reads one decoded content stream
+// (WinAnsi assumed: a bare stream carries no font resources).
+// extract_text reads a whole PDF: it walks the page tree in
+// Kids order (catalog -> /Pages -> /Kids, raw or ObjStm
+// objects, cycle/depth/count capped), inherits /Resources,
+// resolves each page's /Contents (single stream or array,
+// FlateDecode via the same capped inflate as validate), parses
+// the content strictly, and decodes shown text through the
+// page font's ToUnicode map when one is present, else the
+// Symbol/ZapfDingbats/WinAnsi encoding its /BaseFont declares.
+// TJ kerning gaps of -250 or more become a space; Td/TD/Tm/T*
+// and the ' / " operators become line breaks; pages are
+// separated by a line break. Malformed structure is an error,
+// never partial text presented as complete. Layout is not
+// reconstructed: no column detection, no reading-order repair
+// beyond page-tree order, and a font with neither ToUnicode
+// nor a core /BaseFont decodes as WinAnsi.
+
+struct FontMode {
+    name: str = "",
+    mode: u64 = 0,
+    code_len: u64 = 1,
+    tu_codes: Vec<u64> = [],
+    tu_cps: Vec<u64> = [],
+}
+
+fn extract_ops_text(ops: Vec<ContentOp>,
+        fonts: Vec<FontMode>) -> Result<str, str> {
+    let buf = std.bytes.Bytes.new()
+    let out_len: u64 = 0
+    let last: u64 = 0
+    // Decode tables are built lazily per encoding actually
+    // used: inverting Symbol/ZapfDingbats is a scan, and most
+    // pages are WinAnsi-only.
+    let tables = Vec.new<Vec<u64>>()
+    tables.push(Vec.new<u64>())
+    tables.push(Vec.new<u64>())
+    tables.push(Vec.new<u64>())
+    let cur_mode: u64 = 0
+    let cur_font: i64 = -1
+    for op in ops {
+        let name = op.operator
+        if name == "Tf" {
+            cur_font = -1
+            cur_mode = 0
+            let fi: u64 = 0
+            loop {
+                if fi >= fonts.len() { break }
+                if fonts[fi].name == op.operands[0].value {
+                    cur_font = fi.to_i64()
+                    cur_mode = fonts[fi].mode
+                }
+                fi = fi + 1
+            }
+            continue
+        }
+        let newline = name == "Td" || name == "TD" ||
+            name == "Tm" || name == "T*" || name == "'" ||
+            name == "\""
+        if newline && out_len > 0 && last != 10 {
+            buf.push_byte(10)
+            out_len = out_len + 1
+            last = 10
+        }
+        let shown = Vec.new<Vec<u8>>()
+        let gaps = Vec.new<bool>()
+        if name == "Tj" || name == "'" {
+            shown.push(op.operands[0].bytes.clone())
+            gaps.push(false)
+        } else if name == "\"" {
+            shown.push(op.operands[2].bytes.clone())
+            gaps.push(false)
+        } else if name == "TJ" {
+            for item in op.operands[0].items {
+                if item.kind == "string" {
+                    shown.push(item.bytes.clone())
+                    gaps.push(false)
+                } else if item.kind == "number" &&
+                    cs_number_value(item.value) <= -250.0 &&
+                    !shown.is_empty() {
+                    gaps[gaps.len() - 1] = true
+                }
+            }
+        } else {
+            continue
+        }
+        let si: u64 = 0
+        loop {
+            if si >= shown.len() { break }
+            let bs = shown[si].clone()
+            if cur_font >= 0 &&
+                !fonts[cur_font.to_u64()].tu_codes.is_empty() {
+                let fm = fonts[cur_font.to_u64()].clone()
+                let clen: u64 = if fm.code_len == 2 { 2 } else { 1 }
+                let bi: u64 = 0
+                loop {
+                    if bi >= bs.len() { break }
+                    let code = bs[bi].to_u64()
+                    if clen == 2 {
+                        if bi + 1 < bs.len() {
+                            code = code * 256 + bs[bi + 1].to_u64()
+                        } else {
+                            code = code * 256
+                        }
+                    }
+                    bi = bi + clen
+                    let cp: u64 = 65533
+                    let ti: u64 = 0
+                    loop {
+                        if ti >= fm.tu_codes.len() { break }
+                        if fm.tu_codes[ti] == code {
+                            cp = fm.tu_cps[ti]
+                            break
+                        }
+                        ti = ti + 1
+                    }
+                    push_utf8(mut buf, cp)
+                    out_len = out_len + 4
+                    last = cp
+                    if out_len > MAX_EXTRACTED_TEXT_BYTES {
+                        return .Err("extracted text exceeds cap")
+                    }
+                }
+            } else {
+                if tables[cur_mode].is_empty() {
+                    tables[cur_mode] = decode_table(cur_mode)
+                }
+                for b in bs {
+                    let cp = tables[cur_mode][b.to_u64()]
+                    push_utf8(mut buf, cp)
+                    out_len = out_len + 4
+                    last = cp
+                    if out_len > MAX_EXTRACTED_TEXT_BYTES {
+                        return .Err("extracted text exceeds cap")
+                    }
+                }
+            }
+            if gaps[si] && out_len > 0 && last != 32 && last != 10 {
+                buf.push_byte(32)
+                out_len = out_len + 1
+                last = 32
+            }
+            si = si + 1
+        }
+    }
+    .Ok(buf_to_str(buf))
+}
+
+pub fn extract_content_text(data: Vec<u8>) -> Result<str, str> {
+    match parse_content_stream(data) {
+        .Err(m) => .Err(m.clone()),
+        .Ok(ops) => extract_ops_text(ops, Vec.new<FontMode>()),
+    }
+}
+
+// Dictionary bytes of an indirect object: the raw object slice
+// up to its stream/endobj, or its ObjStm-contained slice.
+fn object_dict_bytes(data: Vec<u8>, streams: Vec<ObjStmInfo>,
+        num: u64, gen: u64) -> (Vec<u8>, bool) {
+    match find_obj_header(data, num, gen) {
+        .Some(hpos) => {
+            let dend = object_dict_end(data, hpos)
+            let out = Vec.new<u8>()
+            let i = hpos
+            loop {
+                if i >= dend { break }
+                out.push(data[i])
+                i = i + 1
+            }
+            return (out, true)
+        },
+        .None => {},
+    }
+    if gen == 0 {
+        let (slice, ok) = contained_object(streams, num)
+        if ok { return (slice, true) }
+    }
+    (Vec.new<u8>(), false)
+}
+
+// Parse "num gen R" at pos in a dict slice.
+fn ref_at(slice: Vec<u8>, pos: u64) -> (u64, u64, u64, bool) {
+    let (num, e1, ok1) = parse_uint_checked(slice, pos, slice.len())
+    let (gen, e2, ok2) = parse_uint_checked(slice, e1, slice.len())
+    let rpos = skip_ws_to(slice, e2, slice.len())
+    if ok1 && ok2 && rpos < slice.len() && slice[rpos] == 82 &&
+        (rpos + 1 >= slice.len() || is_delimiter(slice[rpos + 1])) {
+        return (num, gen, rpos + 1, true)
+    }
+    (0, 0, pos, false)
+}
+
+// Value of `key` in a dict slice as dictionary bytes: inline
+// <<...>> or an indirect reference. (bytes, present, ok)
+fn resolve_dict_bytes(data: Vec<u8>, streams: Vec<ObjStmInfo>,
+        slice: Vec<u8>, key: str) -> (Vec<u8>, bool, bool) {
+    let (pos, present) = dict_value_pos(slice, 0, slice.len(), key)
+    if !present { return (Vec.new<u8>(), false, true) }
+    let p = skip_ws_to(slice, pos, slice.len())
+    if p + 1 < slice.len() && slice[p] == 60 && slice[p + 1] == 60 {
+        let (end, ok) = dict_close(slice, p, slice.len())
+        if !ok { return (Vec.new<u8>(), true, false) }
+        let out = Vec.new<u8>()
+        let i = p
+        loop {
+            if i >= end { break }
+            out.push(slice[i])
+            i = i + 1
+        }
+        return (out, true, true)
+    }
+    let (num, gen, _e, rok) = ref_at(slice, p)
+    if rok && num > 0 {
+        let (bytes, ok) = object_dict_bytes(data, streams, num, gen)
+        return (bytes, true, ok)
+    }
+    (Vec.new<u8>(), true, false)
+}
+
+// Parse a ToUnicode CMap stream: bfchar pairs and bfrange
+// triples/arrays, 1- or 2-byte codes, destination decoded as
+// UTF-16BE (first code point; ligature destinations keep their
+// first component). Conflicting duplicates are an error.
+fn parse_tounicode(data: Vec<u8>) -> (Vec<u64>, Vec<u64>, u64, bool) {
+    let codes = Vec.new<u64>()
+    let cps = Vec.new<u64>()
+    let code_len: u64 = 0
+    let pos: u64 = 0
+    let section: u64 = 0
+    let pending = Vec.new<u64>()
+    let pending_lens = Vec.new<u64>()
+    let in_array = false
+    let array_src = Vec.new<u64>()
+    loop {
+        pos = cs_skip(data, pos)
+        if pos >= data.len() { break }
+        let b = data[pos]
+        if b == 60 && pos + 1 < data.len() && data[pos + 1] == 60 {
+            let (end, ok) = dict_close(data, pos, data.len())
+            if !ok { return (codes, cps, code_len, false) }
+            pos = end
+            continue
+        }
+        if b == 60 {
+            let (bs, end, ok) = cs_hex_string(data, pos)
+            if !ok || bs.is_empty() || bs.len() > 8 {
+                return (codes, cps, code_len, false)
+            }
+            let v: u64 = 0
+            for byte in bs { v = v * 256 + byte.to_u64() }
+            if section == 1 {
+                pending.push(v)
+                pending_lens.push(bs.len())
+                if pending.len() == 2 {
+                    if pending_lens[0] != 1 && pending_lens[0] != 2 {
+                        return (codes, cps, code_len, false)
+                    }
+                    if code_len == 0 {
+                        code_len = pending_lens[0]
+                    } else if code_len != pending_lens[0] {
+                        return (codes, cps, code_len, false)
+                    }
+                    let cp = cmap_dst_cp(pending[1], pending_lens[1])
+                    if !tu_insert(mut codes, mut cps, pending[0], cp) {
+                        return (codes, cps, code_len, false)
+                    }
+                    pending = Vec.new<u64>()
+                    pending_lens = Vec.new<u64>()
+                }
+            } else if section == 2 {
+                if in_array {
+                    let idx = array_src[2]
+                    let cp = cmap_dst_cp(v, bs.len())
+                    if !tu_insert(mut codes, mut cps,
+                            array_src[0] + idx, cp) {
+                        return (codes, cps, code_len, false)
+                    }
+                    array_src[2] = idx + 1
+                } else {
+                    pending.push(v)
+                    pending_lens.push(bs.len())
+                    if pending.len() == 3 {
+                        if pending_lens[0] != 1 &&
+                            pending_lens[0] != 2 {
+                            return (codes, cps, code_len, false)
+                        }
+                        if code_len == 0 {
+                            code_len = pending_lens[0]
+                        } else if code_len != pending_lens[0] {
+                            return (codes, cps, code_len, false)
+                        }
+                        if pending[1] < pending[0] ||
+                            pending[1] - pending[0] > 65535 {
+                            return (codes, cps, code_len, false)
+                        }
+                        let base_cp = cmap_dst_cp(
+                            pending[2], pending_lens[2])
+                        let code = pending[0]
+                        loop {
+                            if code > pending[1] { break }
+                            if !tu_insert(mut codes, mut cps, code,
+                                    base_cp + code - pending[0]) {
+                                return (codes, cps, code_len, false)
+                            }
+                            code = code + 1
+                        }
+                        pending = Vec.new<u64>()
+                        pending_lens = Vec.new<u64>()
+                    }
+                }
+            }
+            if codes.len() > 65536 {
+                return (codes, cps, code_len, false)
+            }
+            pos = end
+            continue
+        }
+        if b == 91 {
+            if section == 2 && pending.len() == 2 {
+                if pending_lens[0] != 1 && pending_lens[0] != 2 {
+                    return (codes, cps, code_len, false)
+                }
+                if code_len == 0 {
+                    code_len = pending_lens[0]
+                } else if code_len != pending_lens[0] {
+                    return (codes, cps, code_len, false)
+                }
+                if pending[1] < pending[0] ||
+                    pending[1] - pending[0] > 65535 {
+                    return (codes, cps, code_len, false)
+                }
+                in_array = true
+                array_src = Vec.new<u64>()
+                array_src.push(pending[0])
+                array_src.push(pending[1])
+                array_src.push(0)
+                pending = Vec.new<u64>()
+                pending_lens = Vec.new<u64>()
+            }
+            pos = pos + 1
+            continue
+        }
+        if b == 93 {
+            if in_array {
+                if array_src[0] + array_src[2] != array_src[1] + 1 {
+                    return (codes, cps, code_len, false)
+                }
+                in_array = false
+            }
+            pos = pos + 1
+            continue
+        }
+        if b == 40 {
+            let (end, ok) = skip_literal(data, pos, data.len())
+            if !ok { return (codes, cps, code_len, false) }
+            pos = end
+            continue
+        }
+        if b == 47 {
+            let (_name, end) = read_name(data, pos, data.len())
+            pos = end
+            continue
+        }
+        let (word, end, ok) = cs_word(data, pos)
+        if !ok {
+            // Numbers and stray delimiters outside sections.
+            pos = pos + 1
+            continue
+        }
+        if word == "beginbfchar" { section = 1 }
+        else if word == "endbfchar" {
+            if !pending.is_empty() {
+                return (codes, cps, code_len, false)
+            }
+            section = 0
+        } else if word == "beginbfrange" { section = 2 }
+        else if word == "endbfrange" {
+            if !pending.is_empty() || in_array {
+                return (codes, cps, code_len, false)
+            }
+            section = 0
+        }
+        pos = end
+    }
+    if section != 0 || in_array {
+        return (codes, cps, code_len, false)
+    }
+    (codes, cps, if code_len == 0 { 1 } else { code_len }, true)
+}
+
+fn cmap_dst_cp(v: u64, byte_len: u64) -> u64 {
+    if byte_len <= 2 { return v }
+    // UTF-16BE units packed big-endian; combine a surrogate
+    // pair, else keep the first unit.
+    let shift = (byte_len - 2) * 8
+    let first = (v >> shift) % 65536
+    if first >= 55296 && first <= 56319 && byte_len >= 4 {
+        let second = (v >> (shift - 16)) % 65536
+        if second >= 56320 && second <= 57343 {
+            return 65536 + (first - 55296) * 1024 + (second - 56320)
+        }
+        return 65533
+    }
+    first
+}
+
+fn tu_insert(mut codes: Vec<u64>, mut cps: Vec<u64>, code: u64,
+        cp: u64) -> bool {
+    let i: u64 = 0
+    loop {
+        if i >= codes.len() { break }
+        if codes[i] == code { return cps[i] == cp }
+        i = i + 1
+    }
+    codes.push(code)
+    cps.push(cp)
+    true
+}
+
+// Font modes declared by a page /Resources dictionary.
+fn font_modes(data: Vec<u8>, streams: Vec<ObjStmInfo>,
+        resources: Vec<u8>) -> (Vec<FontMode>, bool) {
+    let fonts = Vec.new<FontMode>()
+    if resources.is_empty() { return (fonts, true) }
+    let (font_dict, present, ok) = resolve_dict_bytes(
+        data, streams, resources, "/Font")
+    if !ok { return (fonts, false) }
+    if !present { return (fonts, true) }
+    // Depth-1 entries of the font dictionary only: nested font
+    // dicts carry their own names, which are not resource names.
+    let pos: u64 = 0
+    let depth: u64 = 0
+    loop {
+        pos = cs_skip(font_dict, pos)
+        if pos >= font_dict.len() { break }
+        let b = font_dict[pos]
+        if b == 60 && pos + 1 < font_dict.len() &&
+            font_dict[pos + 1] == 60 {
+            depth = depth + 1
+            pos = pos + 2
+            continue
+        }
+        if b == 62 && pos + 1 < font_dict.len() &&
+            font_dict[pos + 1] == 62 {
+            if depth > 0 { depth = depth - 1 }
+            pos = pos + 2
+            continue
+        }
+        if b == 40 {
+            let (end, lok) = skip_literal(
+                font_dict, pos, font_dict.len())
+            if !lok { return (fonts, false) }
+            pos = end
+            continue
+        }
+        if b == 47 && depth == 1 {
+            let (name, end) = read_name(
+                font_dict, pos, font_dict.len())
+            let vpos = cs_skip(font_dict, end)
+            let fdict = Vec.new<u8>()
+            let vend = vpos
+            if vpos + 1 < font_dict.len() &&
+                font_dict[vpos] == 60 && font_dict[vpos + 1] == 60 {
+                let (dend, dok) = dict_close(
+                    font_dict, vpos, font_dict.len())
+                if !dok { return (fonts, false) }
+                let i = vpos
+                loop {
+                    if i >= dend { break }
+                    fdict.push(font_dict[i])
+                    i = i + 1
+                }
+                vend = dend
+            } else {
+                let (num, gen, e, rok) = ref_at(font_dict, vpos)
+                if !rok || num == 0 { return (fonts, false) }
+                let (bytes, bok) = object_dict_bytes(
+                    data, streams, num, gen)
+                if !bok { return (fonts, false) }
+                fdict = bytes.clone()
+                vend = e
+            }
+            if fonts.len() >= 1024 { return (fonts, false) }
+            let fm = FontMode { name: name.clone() }
+            let (bpos, bpresent) = dict_value_pos(
+                fdict, 0, fdict.len(), "/BaseFont")
+            if bpresent {
+                let bp = skip_ws_to(fdict, bpos, fdict.len())
+                if bp < fdict.len() && fdict[bp] == 47 {
+                    let (base, _be) = read_name(
+                        fdict, bp, fdict.len())
+                    // Strip a subset tag "ABCDEF+".
+                    let plain = base.clone()
+                    let bi: u64 = 0
+                    loop {
+                        if bi >= base.len() { break }
+                        if base.byte(bi) == 43 {
+                            plain = base[bi + 1..base.len()].clone()
+                            break
+                        }
+                        bi = bi + 1
+                    }
+                    if plain == "Symbol" { fm.mode = 1 }
+                    else if plain == "ZapfDingbats" { fm.mode = 2 }
+                }
+            }
+            let (tpos, tpresent) = dict_value_pos(
+                fdict, 0, fdict.len(), "/ToUnicode")
+            if tpresent {
+                let tp = skip_ws_to(fdict, tpos, fdict.len())
+                let (num, gen, _e, rok) = ref_at(fdict, tp)
+                if !rok || num == 0 { return (fonts, false) }
+                match find_obj_header(data, num, gen) {
+                    .None => return (fonts, false),
+                    .Some(hpos) => {
+                        let (cmap, cok) = stream_object_decode(
+                            data, hpos, 1048576)
+                        if !cok { return (fonts, false) }
+                        let (codes, cps, clen, pok) =
+                            parse_tounicode(cmap)
+                        if !pok { return (fonts, false) }
+                        fm.tu_codes = codes.clone()
+                        fm.tu_cps = cps.clone()
+                        fm.code_len = clen
+                    },
+                }
+            }
+            fonts.push(fm)
+            pos = vend
+            continue
+        }
+        pos = pos + 1
+    }
+    (fonts, true)
+}
+
+struct PageNode {
+    num: u64 = 0,
+    gen: u64 = 0,
+    depth: u64 = 0,
+    resources: Vec<u8> = [],
+}
+
+pub fn extract_text(data: Vec<u8>) -> Result<str, str> {
+    let (_hoff, _version, hok) = pdf_header(data)
+    if !hok { return .Err("not a PDF: bad header") }
+    let (streams, streams_ok) = collect_objstms(data)
+    if !streams_ok { return .Err("malformed object stream") }
+    // Find the catalog (raw or compressed), then its /Pages.
+    let catalog = Vec.new<u8>()
+    let pos: u64 = 0
+    loop {
+        if pos >= data.len() { break }
+        let boundary = pos == 0 || is_ws(data[pos - 1])
+        if data[pos] >= 48 && data[pos] <= 57 && boundary {
+            let (num, gen, ok) = obj_header_at(data, pos)
+            if ok {
+                let dend = object_dict_end(data, pos)
+                if dict_has_type(data, pos, dend, "Catalog") {
+                    let (bytes, bok) = object_dict_bytes(
+                        data, streams, num, gen)
+                    if bok { catalog = bytes.clone() }
+                    break
+                }
+                match find_bytes(data, "endobj", pos) {
+                    .Some(epos) => { pos = epos + 6; continue },
+                    .None => break,
+                }
+            }
+        }
+        pos = pos + 1
+    }
+    if catalog.is_empty() {
+        for info in streams {
+            let i: u64 = 0
+            loop {
+                if i >= info.nums.len() { break }
+                let slice = objstm_object_slice(info, i)
+                if dict_has_type(slice, 0, slice.len(), "Catalog") {
+                    catalog = slice.clone()
+                }
+                i = i + 1
+            }
+            if !catalog.is_empty() { break }
+        }
+    }
+    if catalog.is_empty() { return .Err("catalog not found") }
+    let (pages_num, pages_gen, pages_found) =
+        ref_field(catalog, 0, catalog.len(), "/Pages")
+    if !pages_found || pages_num == 0 {
+        return .Err("page tree not found")
+    }
+    // Iterative Kids-order traversal; the stack is reversed so
+    // children pop in document order.
+    let stack = Vec.new<PageNode>()
+    stack.push(PageNode { num: pages_num, gen: pages_gen })
+    let visited = Vec.new<u64>()
+    let out = std.bytes.Bytes.new()
+    let out_len: u64 = 0
+    let page_count: u64 = 0
+    loop {
+        if stack.is_empty() { break }
+        let node = stack[stack.len() - 1].clone()
+        let rest = Vec.new<PageNode>()
+        let sidx: u64 = 0
+        loop {
+            if sidx + 1 >= stack.len() { break }
+            rest.push(stack[sidx].clone())
+            sidx = sidx + 1
+        }
+        stack = rest.clone()
+        if node.depth > 32 { return .Err("page tree too deep") }
+        for seen in visited {
+            if seen == node.num {
+                return .Err("page tree cycle")
+            }
+        }
+        visited.push(node.num)
+        if visited.len() > 20000 {
+            return .Err("page tree exceeds cap")
+        }
+        let (dict, dok) = object_dict_bytes(
+            data, streams, node.num, node.gen)
+        if !dok { return .Err("page tree object not found") }
+        let (own_res, res_present, res_ok) = resolve_dict_bytes(
+            data, streams, dict, "/Resources")
+        if !res_ok { return .Err("malformed page resources") }
+        let resources = if res_present {
+            own_res.clone()
+        } else {
+            node.resources.clone()
+        }
+        if dict_has_type(dict, 0, dict.len(), "Page") {
+            page_count = page_count + 1
+            if page_count > MAX_PAGES {
+                return .Err("page count exceeds cap")
+            }
+            let (fonts, fok) = font_modes(data, streams, resources)
+            if !fok { return .Err("malformed page fonts") }
+            let (cpos, cpresent) = dict_value_pos(
+                dict, 0, dict.len(), "/Contents")
+            let page_text = "".clone()
+            if cpresent {
+                let p = skip_ws_to(dict, cpos, dict.len())
+                let refs = Vec.new<u64>()
+                let ref_gens = Vec.new<u64>()
+                if p < dict.len() && dict[p] == 91 {
+                    let i = cs_skip(dict, p + 1)
+                    loop {
+                        if i >= dict.len() {
+                            return .Err("malformed page contents")
+                        }
+                        if dict[i] == 93 { break }
+                        if refs.len() >= 64 {
+                            return .Err("page contents exceed cap")
+                        }
+                        let (num, gen, e, rok) = ref_at(dict, i)
+                        if !rok || num == 0 {
+                            return .Err("malformed page contents")
+                        }
+                        refs.push(num)
+                        ref_gens.push(gen)
+                        i = cs_skip(dict, e)
+                    }
+                } else {
+                    let (num, gen, _e, rok) = ref_at(dict, p)
+                    if !rok || num == 0 {
+                        return .Err("malformed page contents")
+                    }
+                    refs.push(num)
+                    ref_gens.push(gen)
+                }
+                let ri: u64 = 0
+                loop {
+                    if ri >= refs.len() { break }
+                    let hpos = match find_obj_header(
+                            data, refs[ri], ref_gens[ri]) {
+                        .Some(v) => v,
+                        .None => return .Err(
+                            "page content stream not found"),
+                    }
+                    let (decoded, sok) = stream_object_decode(
+                        data, hpos, MAX_CONTENT_STREAM_BYTES)
+                    if !sok {
+                        return .Err("page content stream undecodable")
+                    }
+                    let ops = match parse_content_stream(decoded) {
+                        .Ok(v) => v,
+                        .Err(m) => return .Err(m.clone()),
+                    }
+                    let piece = match extract_ops_text(ops, fonts) {
+                        .Ok(v) => v,
+                        .Err(m) => return .Err(m.clone()),
+                    }
+                    if !piece.is_empty() {
+                        if !page_text.is_empty() &&
+                            !page_text.ends_with("\n") {
+                            page_text = "${page_text}\n"
+                        }
+                        page_text = "${page_text}${piece}"
+                    }
+                    ri = ri + 1
+                }
+            }
+            if !page_text.is_empty() {
+                if out_len > 0 {
+                    out.push_byte(10)
+                    out_len = out_len + 1
+                }
+                out.push_str(page_text)
+                out_len = out_len + page_text.len()
+                if out_len > MAX_EXTRACTED_TEXT_BYTES {
+                    return .Err("extracted text exceeds cap")
+                }
+            }
+            continue
+        }
+        // Interior node: /Kids array of references.
+        let (kpos, kpresent) = dict_value_pos(
+            dict, 0, dict.len(), "/Kids")
+        if !kpresent { return .Err("page tree node has no kids") }
+        let p = skip_ws_to(dict, kpos, dict.len())
+        if p >= dict.len() || dict[p] != 91 {
+            return .Err("malformed page tree kids")
+        }
+        let kids = Vec.new<PageNode>()
+        let i = cs_skip(dict, p + 1)
+        loop {
+            if i >= dict.len() {
+                return .Err("malformed page tree kids")
+            }
+            if dict[i] == 93 { break }
+            if kids.len() >= 10000 {
+                return .Err("page tree exceeds cap")
+            }
+            let (num, gen, e, rok) = ref_at(dict, i)
+            if !rok || num == 0 {
+                return .Err("malformed page tree kids")
+            }
+            kids.push(PageNode {
+                num: num,
+                gen: gen,
+                depth: node.depth + 1,
+                resources: resources.clone(),
+            })
+            i = cs_skip(dict, e)
+        }
+        let ki = kids.len()
+        loop {
+            if ki == 0 { break }
+            ki = ki - 1
+            stack.push(kids[ki].clone())
+        }
+    }
+    if page_count == 0 { return .Err("no pages found") }
+    .Ok(buf_to_str(out))
 }
